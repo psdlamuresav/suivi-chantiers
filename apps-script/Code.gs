@@ -1,0 +1,693 @@
+/**
+ * Suivi chantiers PSD – serveur Google Apps Script
+ * ------------------------------------------------
+ * Relié au Google Sheet « Suivi chantiers PSD ». Déployé en application web
+ * (exécuter en tant que : moi ; accès : tout le monde — la protection, ce sont les codes PIN).
+ *
+ * Aucun code PIN ici : ils sont stockés chiffrés (empreinte + sel) dans les propriétés du script.
+ * Les pages (GitHub Pages) envoient des POST en text/plain contenant du JSON :
+ *   { "action": "...", "jeton": "..." | "pin": "...", "appareil": "...", ...paramètres }
+ * Réponse : { "ok": true, ... } ou { "ok": false, "erreur": "message lisible" }
+ *
+ * Données : un onglet par type d'élément. Les premières colonnes sont lisibles
+ * (pour la secrétaire, la direction, l'assistant Claude) ; la dernière colonne « json »
+ * contient l'élément complet, c'est elle que le serveur relit.
+ */
+
+// Numéro de version : augmenté à CHAQUE modification de ce fichier.
+const VERSION = '1.0';
+
+const COLL = {
+  personnes: { onglet: 'Personnes', cols: ['id', 'nom', 'role', 'niveau', 'binome', 'actif'],
+    lire: (o, N) => [o.id, o.nom, o.role, o.niveau || '', N.p(o.binome) || '', o.actif === false ? 'non' : 'oui'] },
+  chantiers: { onglet: 'Chantiers', cols: ['id', 'nom', 'devis', 'client', 'adresse', 'chef', 'km_siege', 'statut'],
+    lire: (o, N) => [o.id, o.nom, o.devis || '', o.client || '', o.adresse || '', o.chef || '', o.km === '' || o.km == null ? '' : Number(o.km), o.statut === 'termine' ? 'terminé' : 'en cours'] },
+  signalements: { onglet: 'Signalements', cols: ['id', 'cree_le', 'chantier', 'technicien', 'type', 'designation', 'qte', 'unite', 'urgence', 'statut', 'passage'],
+    lire: (o, N) => [o.id, o.createdAt ? new Date(o.createdAt) : '', o.chantierId ? N.c(o.chantierId) : (o.autre || ''), N.p(o.techId), o.type, o.designation, o.qte == null ? '' : o.qte, o.unite || '', o.urgence, o.statut, o.passage || ''] },
+  heures: { onglet: 'Heures', cols: ['id', 'technicien', 'date', 'total', 'panier', 'detail', 'envoye', 'valide'],
+    lire: (o, N) => [o.id, N.p(o.techId), o.date, o.vide ? '' : Number(o.total || 0), o.panier ? 'oui' : '', (o.lignes || []).map(l => N.c(l.chantierId) + ' ' + l.heures + ' h').join(' ; '), o.envoye ? 'oui' : '', o.valide ? 'oui' : ''] },
+  bons: { onglet: 'Bons', cols: ['id', 'numero', 'date', 'type', 'chantier', 'client', 'techniciens', 'heures', 'km', 'statut'],
+    lire: (o, N) => [o.id, o.numero, o.date, o.type === 'pv' ? 'PV de réception' : 'Intervention', o.chantierId ? N.c(o.chantierId) : '', o.client || '', (o.techIds || []).map(N.p).join(', '), Number(o.heures || 0), Number(o.km || 0), o.statut === 'signe' ? 'signé' : 'brouillon'] },
+  materiel: { onglet: 'Materiel', cols: ['id', 'chantier', 'designation', 'qte', 'unite', 'charge'],
+    lire: (o, N) => [o.id, N.c(o.chantierId), o.designation, o.qte == null ? '' : o.qte, o.unite || '', o.charge ? 'oui' : ''] },
+  corrections: { onglet: 'Corrections', cols: ['id', 'technicien', 'semaine', 'message', 'statut', 'reponse'],
+    lire: (o, N) => [o.id, N.p(o.techId), o.wk, o.message, o.statut, o.reponse || ''] },
+};
+const AUTRES_ONGLETS = {
+  Parametres: ['cle', 'valeur', 'note'],
+  Photos: ['id', 'drive_id', 'date', 'par'],
+  Journal: ['date', 'personne', 'action', 'chantier', 'detail'],
+};
+const PARAMS_DEFAUT = [
+  ['base', 35, 'heures normales par semaine'],
+  ['seuil25', 39, 'heures majorées à 25 % jusqu\'à'],
+  ['panierH', 6, 'un panier par journée de plus de (h)'],
+  ['butoir', 3, 'date limite des heures : jour du mois suivant'],
+  ['siege', '68 rue des Alpes, 38350 La Mure', 'adresse de départ pour les km'],
+  ['tauxFG', 25, 'Sage : frais généraux %'],
+  ['mo_deb', 36.9231, 'Sage : main d\'oeuvre déboursé €/h'],
+  ['mo_ben', 51.6667, 'Sage : main d\'oeuvre bénéfice %'],
+  ['km_deb', 0.83, 'Sage : km déboursé €'],
+  ['km_ben', 30, 'Sage : km bénéfice %'],
+  ['piece_ben', 30, 'Sage : pièces bénéfice %'],
+];
+const NUM_PARAMS = ['base', 'seuil25', 'panierH', 'butoir', 'tauxFG', 'mo_deb', 'mo_ben', 'km_deb', 'km_ben', 'piece_ben'];
+
+const ROLES = ['technicien', 'chef', 'bureau'];      // chef = technicien qui a aussi l'accès bureau
+const DUREE_JETON = 90 * 24 * 3600 * 1000;           // une connexion reste valable 90 jours
+const SEUIL_BLOCAGE = 30, DUREE_BLOCAGE = 900;      // 30 essais ratés (tous appareils) → 15 min de blocage
+const TZ = 'Europe/Paris';
+
+// b : réservé au bureau (et aux chefs) ; e : écrit dans le classeur (une écriture à la fois)
+const ACTIONS = {
+  connexion: { fn: aConnexion },
+  sync: { fn: aSync },
+  photo: { fn: aPhoto },
+  photo_envoyer: { e: 1, fn: aPhotoEnvoyer },
+  distance: { fn: aDistance },
+  journal: { b: 1, fn: aJournal },
+  sig_enregistrer: { e: 1, fn: aSigEnregistrer },
+  sig_etape: { b: 1, e: 1, fn: aSigEtape },
+  heures_semaine: { e: 1, fn: aHeuresSemaine },
+  heures_valider: { b: 1, e: 1, fn: aHeuresValider },
+  corr_demander: { e: 1, fn: aCorrDemander },
+  corr_traiter: { b: 1, e: 1, fn: aCorrTraiter },
+  bon_enregistrer: { e: 1, fn: aBonEnregistrer },
+  bon_pieces: { b: 1, e: 1, fn: aBonPieces },
+  bon_exporte: { b: 1, e: 1, fn: aBonExporte },
+  bon_supprimer: { b: 1, e: 1, fn: aBonSupprimer },
+  chantier_enregistrer: { b: 1, e: 1, fn: aChantierEnregistrer },
+  materiel_enregistrer: { e: 1, fn: aMaterielEnregistrer },
+  materiel_supprimer: { b: 1, e: 1, fn: aMaterielSupprimer },
+  personne_enregistrer: { b: 1, e: 1, fn: aPersonneEnregistrer },
+  personne_pin: { b: 1, e: 1, fn: aPersonnePin },
+  params_enregistrer: { b: 1, e: 1, fn: aParamsEnregistrer },
+  demo_charger: { b: 1, e: 1, fn: aDemoCharger },
+  demo_effacer: { b: 1, e: 1, fn: aDemoEffacer },
+};
+
+// =====================================================================
+// Point d'entrée web
+// =====================================================================
+function doPost(e) {
+  let req;
+  try { req = JSON.parse(e.postData.contents); } catch (err) { return json({ ok: false, erreur: 'Requête illisible.' }); }
+  try { return json(traiter(req)); } catch (err) { return json({ ok: false, erreur: err && err.message ? err.message : String(err) }); }
+}
+function doGet() { return json({ ok: true, message: 'Suivi chantiers PSD : serveur actif', version: VERSION }); }
+function json(obj) { return ContentService.createTextOutput(JSON.stringify(obj)).setMimeType(ContentService.MimeType.JSON); }
+
+function traiter(req) {
+  const def = ACTIONS[req.action];
+  if (!def) throw new Error('Action inconnue : mettez l\'appli à jour (rechargez la page).');
+  const ctx = { req: req, cache: {}, out: {}, journal: [] };
+  const auth = authentifier(req);
+  ctx.moi = auth.moi; ctx.auth = auth; ctx.bureau = estBureau(auth.moi);
+  if (def.b && !ctx.bureau) throw new Error('Réservé au bureau.');
+  // Une opération déjà faite (renvoyée par la file d'attente du téléphone) n'est pas refaite
+  const cache = CacheService.getScriptCache();
+  const cleOp = req.opId ? 'op_' + String(req.opId).slice(0, 80) : '';
+  if (cleOp && def.e) { const deja = cache.get(cleOp); if (deja) return JSON.parse(deja); }
+  if (!def.e) { ctx.params = lireParams(); return Object.assign({ ok: true }, def.fn(ctx)); }
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(25000)) throw new Error('Serveur occupé, réessayez dans un instant.');
+  try {
+    ctx.params = lireParams();
+    const res = Object.assign({ ok: true }, def.fn(ctx), { records: ctx.out });
+    ecrireJournal(ctx);
+    SpreadsheetApp.flush();
+    if (cleOp) { try { const s = JSON.stringify(res); if (s.length < 90000) cache.put(cleOp, s, 21600); } catch (e) { /* facultatif */ } }
+    return res;
+  } finally { lock.releaseLock(); }
+}
+
+function estBureau(p) { return !!p && (p.role === 'bureau' || p.role === 'chef'); }
+function estTech(p) { return !!p && (p.role === 'technicien' || p.role === 'chef'); }
+
+// =====================================================================
+// Codes PIN et jetons (même principe que la caisse QR)
+// =====================================================================
+function hashPin(pin) {
+  const sel = PropertiesService.getScriptProperties().getProperty('SEL') || '';
+  const d = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, sel + '|' + pin, Utilities.Charset.UTF_8);
+  return d.map(b => ((b + 256) % 256).toString(16).padStart(2, '0')).join('');
+}
+function empreinte(h) { return String(h || '').slice(0, 16); }
+function lireJetons() { try { return JSON.parse(PropertiesService.getScriptProperties().getProperty('JETONS') || '{}'); } catch (e) { return {}; } }
+
+function authentifier(req) {
+  const props = PropertiesService.getScriptProperties();
+  if (req.jeton) {
+    const j = lireJetons()[String(req.jeton)];
+    if (j && j[1] > Date.now() && j[2] === empreinte(props.getProperty('PIN_' + j[0]))) {
+      const moi = personne(j[0]);
+      if (moi && moi.actif !== false && !moi.supprime) return { moi: moi, jeton: String(req.jeton) };
+    }
+    throw new Error('Session expirée ou code PIN changé : retapez votre code PIN.');
+  }
+  if (req.action !== 'connexion') throw new Error('Session expirée ou code PIN changé : retapez votre code PIN.');
+  return { moi: verifierPin(req.pin, req.appareil), parPin: true };
+}
+
+function verifierPin(pin, appareil) {
+  pin = String(pin == null ? '' : pin).trim();
+  const cache = CacheService.getScriptCache();
+  if (cache.get('blocage_global')) throw new Error("Trop d'essais de code PIN : connexions bloquées 15 minutes. Les téléphones déjà connectés continuent de fonctionner.");
+  const props = PropertiesService.getScriptProperties();
+  if (/^\d{6}$/.test(pin)) {
+    const h = hashPin(pin), all = props.getProperties();
+    const cle = Object.keys(all).find(k => k.indexOf('PIN_') === 0 && all[k] === h);
+    if (cle) {
+      const p = personne(cle.slice(4));
+      if (p && p.actif !== false && !p.supprime) return p;
+    }
+  }
+  const cleApp = 'echecs_' + String(appareil || 'inconnu').slice(0, 60);
+  const nApp = Number(cache.get(cleApp) || 0) + 1, nTous = Number(cache.get('echecs_tous') || 0) + 1;
+  cache.put(cleApp, String(nApp), 300); cache.put('echecs_tous', String(nTous), DUREE_BLOCAGE);
+  if (nTous >= SEUIL_BLOCAGE) { cache.put('blocage_global', '1', DUREE_BLOCAGE); cache.put('echecs_tous', '0', DUREE_BLOCAGE); }
+  Utilities.sleep(nTous > 10 ? 3000 : 800);
+  if (nApp > 5) throw new Error("Trop d'essais sur ce téléphone : attendez 5 minutes.");
+  throw new Error('Code PIN incorrect.');
+}
+
+function creerJeton(id) {
+  const lock = LockService.getScriptLock(); lock.waitLock(10000);
+  try {
+    const props = PropertiesService.getScriptProperties(), j = lireJetons(), now = Date.now();
+    Object.keys(j).forEach(k => { if (j[k][1] < now) delete j[k]; });
+    // au plus 4 téléphones par personne et 150 jetons en tout (les plus anciens partent)
+    const miens = Object.keys(j).filter(k => j[k][0] === id).sort((a, b) => j[a][1] - j[b][1]);
+    while (miens.length >= 4) delete j[miens.shift()];
+    const cles = Object.keys(j).sort((a, b) => j[a][1] - j[b][1]);
+    while (cles.length >= 150) delete j[cles.shift()];
+    const tok = Utilities.getUuid().replace(/-/g, '');
+    j[tok] = [id, now + DUREE_JETON, empreinte(props.getProperty('PIN_' + id))];
+    props.setProperty('JETONS', JSON.stringify(j));
+    return tok;
+  } finally { lock.releaseLock(); }
+}
+
+function definirPin(id, pin) {
+  if (!/^\d{6}$/.test(String(pin))) throw new Error('Le code PIN doit faire exactement 6 chiffres.');
+  const props = PropertiesService.getScriptProperties();
+  if (!props.getProperty('SEL')) props.setProperty('SEL', Utilities.getUuid());
+  const h = hashPin(String(pin)), all = props.getProperties();
+  const autre = Object.keys(all).find(k => k.indexOf('PIN_') === 0 && k !== 'PIN_' + id && all[k] === h);
+  if (autre) throw new Error('Ce code est déjà utilisé par quelqu\'un d\'autre : choisissez-en un autre.');
+  props.setProperty('PIN_' + id, h);
+}
+
+// =====================================================================
+// Accès aux onglets
+// =====================================================================
+function feuille(nom) {
+  const sh = SpreadsheetApp.getActive().getSheetByName(nom);
+  if (!sh) throw new Error('Onglet « ' + nom + ' » manquant : menu Suivi chantiers > 1. Installer.');
+  return sh;
+}
+/** Charge un onglet d'éléments (une fois par requête) : { sh, nc, v (lignes), idx (id → n° de ligne) } */
+function T(ctx, coll) {
+  if (ctx.cache[coll]) return ctx.cache[coll];
+  const sh = feuille(COLL[coll].onglet), nc = COLL[coll].cols.length + 2, n = sh.getLastRow();
+  const v = n > 1 ? sh.getRange(2, 1, n - 1, nc).getValues() : [];
+  const idx = {};
+  v.forEach((r, i) => { idx[String(r[0])] = i; });
+  return (ctx.cache[coll] = { sh: sh, nc: nc, v: v, idx: idx });
+}
+function objets(ctx, coll) {
+  return T(ctx, coll).v.map(r => { try { return JSON.parse(r[r.length - 1]); } catch (e) { return null; } }).filter(Boolean);
+}
+function un(ctx, coll, id) {
+  const t = T(ctx, coll), i = t.idx[String(id)];
+  if (i == null) return null;
+  try { return JSON.parse(t.v[i][t.nc - 1]); } catch (e) { return null; }
+}
+function noms(ctx) {
+  if (ctx.N) return ctx.N;
+  const P = {}, C = {};
+  objets(ctx, 'personnes').forEach(p => { P[p.id] = p.nom; });
+  objets(ctx, 'chantiers').forEach(c => { C[c.id] = c.nom; });
+  const sp = { _depot: 'Dépôt / atelier', _bureau: 'Bureau / magasin' };
+  return (ctx.N = { p: id => id ? (P[id] || '') : '', c: id => id ? (sp[id] || C[id] || '') : '' });
+}
+let dernierMaj = 0;
+/** Enregistre un élément (ajout ou mise à jour de sa ligne) et le renvoie au téléphone. */
+function put(ctx, coll, o) {
+  const now = Date.now();
+  o.maj = now > dernierMaj ? now : dernierMaj + 1; dernierMaj = o.maj;
+  o.majPar = ctx.moi ? ctx.moi.id : 'proprietaire';
+  const t = T(ctx, coll);
+  if (coll === 'personnes' || coll === 'chantiers') ctx.N = null;
+  const ligne = proteger(COLL[coll].lire(o, noms(ctx)).concat([new Date(o.maj), JSON.stringify(o)]));
+  const i = t.idx[String(o.id)];
+  if (i == null) { t.sh.getRange(t.v.length + 2, 1, 1, t.nc).setValues([ligne]); t.idx[String(o.id)] = t.v.length; t.v.push(ligne); }
+  else { t.sh.getRange(i + 2, 1, 1, t.nc).setValues([ligne]); t.v[i] = ligne; }
+  (ctx.out[coll] = ctx.out[coll] || []).push(o);
+  return o;
+}
+function proteger(l) { return l.map(v => typeof v === 'string' && /^[=+\-@]/.test(v) ? "'" + v : v); }
+function personne(id) { return un({ cache: {} }, 'personnes', id); }
+
+function lireParams() {
+  const v = feuille('Parametres').getDataRange().getValues(), p = {};
+  PARAMS_DEFAUT.forEach(d => { p[d[0]] = d[1]; });
+  for (let i = 1; i < v.length; i++) {
+    const k = String(v[i][0]).trim(); if (!k) continue;
+    p[k] = NUM_PARAMS.indexOf(k) >= 0 ? Number(String(v[i][1]).replace(',', '.')) : String(v[i][1]);
+  }
+  return p;
+}
+function log(ctx, action, chantierId, detail) { ctx.journal.push([action, chantierId || '', detail || '']); }
+function ecrireJournal(ctx) {
+  if (!ctx.journal.length) return;
+  const sh = feuille('Journal'), N = noms(ctx);
+  const l = ctx.journal.map(j => proteger([new Date(), ctx.moi ? ctx.moi.nom : 'propriétaire', j[0], N.c(j[1]), String(j[2]).slice(0, 500)]));
+  sh.getRange(sh.getLastRow() + 1, 1, l.length, 5).setValues(l);
+}
+
+// ---------- utilitaires ----------
+function txt(s, max) { return String(s == null ? '' : s).trim().slice(0, max || 500); }
+function nb(v) { const n = parseFloat(String(v == null ? '' : v).replace(',', '.')); return isFinite(n) ? n : 0; }
+function idOk(id) { const s = String(id || ''); if (!/^[A-Za-z0-9_\-]{4,80}$/.test(s)) throw new Error('Identifiant invalide.'); return s; }
+function aujourdhui() { return Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd'); }
+function addJours(s, n) { const d = new Date(s + 'T12:00:00Z'); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); }
+function moisSuivant(m) { const y = +m.slice(0, 4), mo = +m.slice(5, 7); return mo === 12 ? (y + 1) + '-01' : y + '-' + String(mo + 1).padStart(2, '0'); }
+function dateLimite(wk, p) { const j = Math.min(28, Math.max(1, Math.round(nb(p.butoir)) || 3)); return moisSuivant(wk.slice(0, 7)) + '-' + String(j).padStart(2, '0'); }
+function uid() { return Utilities.getUuid().replace(/-/g, '').slice(0, 20); }
+
+// =====================================================================
+// Actions
+// =====================================================================
+function aConnexion(ctx) {
+  const jeton = ctx.auth.parPin ? creerJeton(ctx.moi.id) : ctx.auth.jeton;
+  return { jeton: jeton, moi: ctx.moi, version: VERSION };
+}
+
+/** Tout ce qui a changé depuis la dernière synchro (depuis = 0 : premier chargement du téléphone). */
+function aSync(ctx) {
+  const depuis = Number(ctx.req.depuis) || 0, moi = ctx.moi, b = ctx.bureau;
+  const records = {}, auj = aujourdhui();
+  const loin = j => addJours(auj, -j);
+  Object.keys(COLL).forEach(coll => {
+    let l = objets(ctx, coll).filter(o => (o.maj || 0) > depuis);
+    if (!depuis) l = l.filter(o => !o.supprime);
+    if (coll === 'heures' || coll === 'corrections') {
+      if (!b) l = l.filter(o => o.techId === moi.id);
+      if (!depuis) l = l.filter(o => (o.date || o.wk || '') >= loin(b ? 420 : 130));
+    }
+    if (coll === 'bons') {
+      if (!b) l = l.filter(o => (o.techIds || []).indexOf(moi.id) >= 0);
+      if (!depuis) l = l.filter(o => (o.date || '') >= loin(b ? 420 : 200));
+    }
+    if (coll === 'signalements' && !depuis) l = l.filter(o => o.statut !== 'clos' || (o.maj || 0) > Date.now() - 120 * 86400000);
+    records[coll] = l;
+  });
+  return { records: records, maintenant: Date.now(), params: ctx.params, moi: moi, version: VERSION };
+}
+
+// ---------- photos et signatures (dossier Drive, jamais publics) ----------
+function dossierPhotos() {
+  const props = PropertiesService.getScriptProperties();
+  const id = props.getProperty('DOSSIER_PHOTOS');
+  if (id) { try { return DriveApp.getFolderById(id); } catch (e) { /* recréé ci-dessous */ } }
+  const d = DriveApp.createFolder('Suivi chantiers PSD – photos');
+  props.setProperty('DOSSIER_PHOTOS', d.getId());
+  return d;
+}
+function lignePhoto(id) {
+  const sh = feuille('Photos'), n = sh.getLastRow();
+  if (n < 2) return null;
+  const v = sh.getRange(2, 1, n - 1, 2).getValues();
+  for (let i = 0; i < v.length; i++) if (String(v[i][0]) === id) return String(v[i][1]);
+  return null;
+}
+function aPhotoEnvoyer(ctx) {
+  const id = idOk(ctx.req.id);
+  if (lignePhoto(id)) return { id: id };
+  const type = /^image\/(jpeg|png)$/.test(ctx.req.type) ? ctx.req.type : 'image/jpeg';
+  const data = String(ctx.req.data || '');
+  if (data.length > 4000000) throw new Error('Photo trop lourde.');
+  const blob = Utilities.newBlob(Utilities.base64Decode(data), type, id + (type === 'image/png' ? '.png' : '.jpg'));
+  const f = dossierPhotos().createFile(blob);
+  feuille('Photos').appendRow([id, f.getId(), new Date(), ctx.moi.nom]);
+  return { id: id };
+}
+function aPhoto(ctx) {
+  const id = idOk(ctx.req.id), did = lignePhoto(id);
+  if (!did) throw new Error('Photo introuvable (pas encore envoyée par le téléphone qui l\'a prise ?)');
+  const blob = DriveApp.getFileById(did).getBlob();
+  return { id: id, type: blob.getContentType(), data: Utilities.base64Encode(blob.getBytes()) };
+}
+
+// ---------- distance par la route (un seul point GPS, jamais enregistré) ----------
+function aDistance(ctx) {
+  const d = ctx.req.depart, a = txt(ctx.req.arrivee, 300);
+  if (!a) throw new Error('Adresse d\'arrivée manquante (renseignez l\'adresse du chantier).');
+  let depart;
+  if (d && typeof d === 'object' && isFinite(d.lat) && isFinite(d.lng)) depart = Number(d.lat).toFixed(5) + ',' + Number(d.lng).toFixed(5);
+  else depart = txt(d, 300) || ctx.params.siege;
+  const r = Maps.newDirectionFinder().setOrigin(depart).setDestination(a).setMode(Maps.DirectionFinder.Mode.DRIVING).setRegion('fr').getDirections();
+  if (!r || !r.routes || !r.routes.length) throw new Error('Itinéraire introuvable : vérifiez l\'adresse.');
+  const m = r.routes[0].legs.reduce((s, l) => s + l.distance.value, 0);
+  return { km: Math.round(m / 1000) };
+}
+
+function aJournal(ctx) {
+  const sh = feuille('Journal'), n = sh.getLastRow();
+  if (n < 2) return { lignes: [] };
+  const k = Math.min(300, n - 1);
+  const v = sh.getRange(n - k + 1, 1, k, 5).getValues().reverse();
+  return { lignes: v.map(r => ({ at: r[0] instanceof Date ? r[0].getTime() : 0, qui: r[1], action: r[2], chantier: r[3], detail: r[4] })) };
+}
+
+// ---------- signalements ----------
+const ETAPES = { signale: 'commande', commande: 'livre', livre: 'clos' };
+const NOMS_ETAPES = { signale: 'Signalé', commande: 'Commandé', livre: 'Livré sur chantier', clos: 'Clos' };
+function aSigEnregistrer(ctx) {
+  const s = ctx.req.sig || {}, id = idOk(s.id), ex = un(ctx, 'signalements', id), moi = ctx.moi;
+  if (ex && !ctx.bureau && (ex.techId !== moi.id || ex.statut !== 'signale')) throw new Error('Ce signalement est déjà pris en charge par le bureau : ajoutez plutôt un nouveau signalement.');
+  const o = Object.assign({}, ex || {}, {
+    id: id, type: s.type === 'probleme' ? 'probleme' : 'manque', chantierId: txt(s.chantierId, 80), autre: txt(s.autre, 200),
+    designation: txt(s.designation, 300), qte: s.type === 'manque' ? nb(s.qte) || null : null, unite: txt(s.unite, 20),
+    urgence: ['bloquant', 'semaine', 'normal'].indexOf(s.urgence) >= 0 ? s.urgence : 'semaine', passage: txt(s.passage, 10) || null,
+    commentaire: txt(s.commentaire, 2000), photos: (s.photos || []).map(idOk).slice(0, 12),
+  });
+  if (!o.designation) throw new Error('Décrivez ce qui manque ou le problème.');
+  if (!ex) {
+    o.techId = estTech(moi) || !s.techId ? moi.id : txt(s.techId, 80);
+    o.statut = 'signale'; o.createdAt = Number(s.createdAt) || Date.now();
+    o.histo = [{ at: o.createdAt, statut: 'signale', acteur: moi.id, note: '' }];
+    log(ctx, o.type === 'manque' ? 'Manque signalé' : 'Problème signalé', o.chantierId, o.designation);
+  }
+  put(ctx, 'signalements', o);
+  return {};
+}
+function aSigEtape(ctx) {
+  const s = un(ctx, 'signalements', idOk(ctx.req.id));
+  if (!s) throw new Error('Signalement introuvable.');
+  const vers = String(ctx.req.vers || ''), note = txt(ctx.req.note, 500);
+  if (vers === 'note') { if (!note) return {}; }
+  else if (vers === 'rouvrir') { if (s.statut !== 'clos') return {}; s.statut = 'signale'; }
+  else { if (s.statut !== ctx.req.de || ETAPES[s.statut] !== vers) return {}; s.statut = vers; } // déjà fait sur un autre poste
+  s.histo = (s.histo || []).concat([{ at: Date.now(), statut: s.statut, acteur: ctx.moi.id, note: vers === 'rouvrir' ? 'Rouvert' : note }]);
+  if (vers === 'livre') s.livreLe = Date.now();
+  put(ctx, 'signalements', s);
+  log(ctx, vers === 'note' ? 'Note' : vers === 'rouvrir' ? 'Signalement rouvert' : NOMS_ETAPES[vers], s.chantierId, s.designation + (note ? ' — ' + note : ''));
+  return {};
+}
+
+// ---------- heures ----------
+function etatSemaine(ctx, techId, wk) {
+  const docs = objets(ctx, 'heures').filter(h => h.techId === techId && !h.supprime && !h.vide && h.date >= wk && h.date <= addJours(wk, 6));
+  const corr = objets(ctx, 'corrections').find(c => c.techId === techId && c.wk === wk && c.statut === 'acceptee');
+  if (corr) return { verrou: false, corr: corr };
+  if (docs.length && docs.every(h => h.valide)) return { verrou: 'valide' };
+  if (aujourdhui() > dateLimite(wk, ctx.params)) return { verrou: 'butoir' };
+  return { verrou: false };
+}
+function aHeuresSemaine(ctx) {
+  const r = ctx.req, moi = ctx.moi, wk = txt(r.wk, 10);
+  const techId = ctx.bureau && r.techId ? txt(r.techId, 80) : moi.id;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(wk)) throw new Error('Semaine invalide.');
+  const st = etatSemaine(ctx, techId, wk);
+  if (st.verrou && !ctx.bureau) throw new Error(st.verrou === 'valide' ? 'Semaine déjà validée par le bureau : utilisez « Signaler une erreur ».' : 'La date limite est passée pour ce mois : utilisez « Signaler une erreur ».');
+  const p = ctx.params;
+  let n = 0;
+  (r.jours || []).forEach(j => {
+    const date = txt(j.date, 10);
+    if (date < wk || date > addJours(wk, 6)) return;
+    const id = techId + '_' + date, ex = un(ctx, 'heures', id);
+    const lignes = (j.lignes || []).filter(l => l.chantierId && nb(l.heures) > 0).slice(0, 12)
+      .map(l => ({ chantierId: txt(l.chantierId, 80), heures: Math.min(24, nb(l.heures)), note: txt(l.note, 300), bonId: l.bonId ? txt(l.bonId, 80) : undefined }));
+    if (!lignes.length) { if (ex && !ex.supprime) { ex.supprime = true; put(ctx, 'heures', ex); n++; } return; }
+    const total = lignes.reduce((a, l) => a + l.heures, 0);
+    put(ctx, 'heures', { id: id, techId: techId, date: date, lignes: lignes, total: total, panier: total > nb(p.panierH),
+      envoye: !!r.envoyer || !!(ex && ex.envoye && !ex.supprime), valide: false });
+    n++;
+  });
+  // Semaine envoyée sans aucune heure (congés, arrêt…) : petit repère pour le bureau
+  const vid = techId + '_' + wk + '_semaine', exv = un(ctx, 'heures', vid);
+  const aucune = !objets(ctx, 'heures').some(h => h.techId === techId && !h.vide && !h.supprime && h.date >= wk && h.date <= addJours(wk, 6));
+  if (r.envoyer && aucune) put(ctx, 'heures', { id: vid, techId: techId, date: wk, lignes: [], total: 0, vide: true, envoye: true, valide: false });
+  else if (exv && !exv.supprime && !aucune) { exv.supprime = true; put(ctx, 'heures', exv); }
+  if (st.corr && r.envoyer) { st.corr.statut = 'terminee'; put(ctx, 'corrections', st.corr); }
+  log(ctx, r.envoyer ? 'Heures envoyées' : 'Heures enregistrées', '', noms(ctx).p(techId) + ' · semaine du ' + wk);
+  return { n: n };
+}
+function aHeuresValider(ctx) {
+  const techId = txt(ctx.req.techId, 80), wk = txt(ctx.req.wk, 10);
+  objets(ctx, 'heures').filter(h => h.techId === techId && !h.supprime && h.date >= wk && h.date <= addJours(wk, 6))
+    .forEach(h => { h.valide = true; h.envoye = true; h.valideLe = Date.now(); h.valideBy = ctx.moi.id; put(ctx, 'heures', h); });
+  log(ctx, 'Heures validées', '', noms(ctx).p(techId) + ' · semaine du ' + wk);
+  return {};
+}
+function aCorrDemander(ctx) {
+  const id = idOk(ctx.req.id), msg = txt(ctx.req.message, 1000), wk = txt(ctx.req.wk, 10);
+  if (!msg) throw new Error('Expliquez en quelques mots ce qui est faux.');
+  if (un(ctx, 'corrections', id)) return {};
+  put(ctx, 'corrections', { id: id, techId: ctx.moi.id, wk: wk, message: msg, statut: 'demande', createdAt: Date.now() });
+  log(ctx, 'Erreur d\'heures signalée', '', ctx.moi.nom + ' · semaine du ' + wk + ' — ' + msg);
+  return {};
+}
+function aCorrTraiter(ctx) {
+  const c = un(ctx, 'corrections', idOk(ctx.req.id));
+  if (!c || c.statut !== 'demande') return {};
+  const ok = !!ctx.req.accepter;
+  c.statut = ok ? 'acceptee' : 'refusee'; c.reponse = txt(ctx.req.reponse, 500); c.traiteLe = Date.now(); c.traiteBy = ctx.moi.id;
+  put(ctx, 'corrections', c);
+  if (ok) objets(ctx, 'heures').filter(h => h.techId === c.techId && !h.supprime && h.date >= c.wk && h.date <= addJours(c.wk, 6))
+    .forEach(h => { h.valide = false; h.envoye = false; put(ctx, 'heures', h); });
+  log(ctx, ok ? 'Semaine rouverte pour correction' : 'Correction refusée', '', noms(ctx).p(c.techId) + ' · semaine du ' + c.wk + (c.reponse ? ' — ' + c.reponse : ''));
+  return {};
+}
+
+// ---------- bons d'intervention et PV ----------
+function aBonEnregistrer(ctx) {
+  const b = ctx.req.bon || {}, id = idOk(b.id), ex = un(ctx, 'bons', id), moi = ctx.moi;
+  if (ex && ex.statut === 'signe') throw new Error('Ce bon est déjà signé : il ne peut plus être modifié.');
+  const techIds = (b.techIds || []).map(x => txt(x, 80)).filter(Boolean).slice(0, 6);
+  if (!ctx.bureau && techIds.indexOf(moi.id) < 0) throw new Error('Cochez-vous dans les techniciens du bon.');
+  if (!techIds.length) throw new Error('Cochez au moins un technicien.');
+  const valider = !!ctx.req.valider;
+  if (valider && !b.signature) throw new Error('Faites signer le client avant de valider.');
+  if (valider && !txt(b.signataire, 100)) throw new Error('Indiquez le nom du signataire.');
+  const ch = b.chantierId ? un(ctx, 'chantiers', b.chantierId) : null;
+  // Numéro unique : si un autre bon porte déjà ce numéro (deux téléphones hors ligne), on ajoute une lettre
+  let numero = txt(b.numero, 30) || 'BI';
+  const pris = {}; objets(ctx, 'bons').forEach(x => { if (x.id !== id && !x.supprime) pris[x.numero] = 1; });
+  if (pris[numero]) { let k = 0; while (pris[numero + String.fromCharCode(66 + k)]) k++; numero = numero + String.fromCharCode(66 + k); }
+  const o = Object.assign({}, ex || {}, {
+    id: id, type: b.type === 'pv' ? 'pv' : 'intervention', numero: numero, chantierId: txt(b.chantierId, 80),
+    client: txt(b.client, 200) || (ch ? ch.client || '' : ''), adresse: txt(b.adresse, 300) || (ch ? ch.adresse || '' : ''),
+    date: txt(b.date, 10), techIds: techIds, heures: nb(b.heures), km: nb(b.km), travaux: txt(b.travaux, 4000),
+    pieces: (b.pieces || []).filter(p => p.designation || p.photo || p.ref).slice(0, 60).map(p => ({
+      designation: txt(p.designation, 200), ref: txt(p.ref, 100), qte: nb(p.qte), unite: txt(p.unite, 10) || 'u',
+      photo: p.photo ? idOk(p.photo) : null, pa: ex && ex.pieces ? (ex.pieces.find(q => q.photo && q.photo === p.photo) || {}).pa : undefined })),
+    reserves: txt(b.reserves, 2000), signataire: txt(b.signataire, 100), signature: b.signature ? idOk(b.signature) : null,
+    statut: valider ? 'signe' : 'brouillon', signeLe: valider ? Date.now() : null,
+  });
+  if (!ex) { o.createdAt = Date.now(); o.createdBy = moi.id; }
+  put(ctx, 'bons', o);
+  log(ctx, valider ? (o.type === 'pv' ? 'PV signé' : 'Bon signé') : 'Bon enregistré', o.chantierId, o.numero + ' · ' + o.client);
+  return { numero: numero };
+}
+function aBonPieces(ctx) {
+  const b = un(ctx, 'bons', idOk(ctx.req.id));
+  if (!b) throw new Error('Bon introuvable.');
+  const i = Number(ctx.req.i), p = (b.pieces || [])[i];
+  if (!p) return {};
+  const ch = ctx.req.champs || {};
+  if ('designation' in ch) p.designation = txt(ch.designation, 200);
+  if ('qte' in ch) p.qte = nb(ch.qte);
+  if ('pa' in ch) p.pa = ch.pa === '' || ch.pa == null ? null : nb(ch.pa);
+  put(ctx, 'bons', b);
+  return {};
+}
+function aBonExporte(ctx) { const b = un(ctx, 'bons', idOk(ctx.req.id)); if (b && !b.exporte) { b.exporte = Date.now(); put(ctx, 'bons', b); log(ctx, 'Export Sage', b.chantierId, b.numero); } return {}; }
+function aBonSupprimer(ctx) { const b = un(ctx, 'bons', idOk(ctx.req.id)); if (b && !b.supprime) { b.supprime = true; put(ctx, 'bons', b); log(ctx, 'Bon supprimé', b.chantierId, b.numero); } return {}; }
+
+// ---------- chantiers, matériel, équipe, réglages ----------
+function aChantierEnregistrer(ctx) {
+  const c = ctx.req.chantier || {}, id = idOk(c.id), ex = un(ctx, 'chantiers', id);
+  const o = Object.assign({}, ex || {}, { id: id, nom: txt(c.nom, 150), devis: txt(c.devis, 40), client: txt(c.client, 200), adresse: txt(c.adresse, 300),
+    chef: txt(c.chef, 100), km: c.km === '' || c.km == null ? null : nb(c.km), statut: c.statut === 'termine' ? 'termine' : 'encours', notes: txt(c.notes, 2000) });
+  if (!o.nom) throw new Error('Donnez un nom au chantier.');
+  if (!ex) o.createdAt = Date.now();
+  put(ctx, 'chantiers', o);
+  log(ctx, ex ? 'Chantier modifié' : 'Chantier créé', id, o.nom);
+  return {};
+}
+function aMaterielEnregistrer(ctx) {
+  const m = ctx.req.item || {}, id = idOk(m.id), ex = un(ctx, 'materiel', id);
+  let o;
+  if (!ctx.bureau) { // le technicien ne fait que cocher « chargé »
+    if (!ex) throw new Error('Réservé au bureau.');
+    o = Object.assign({}, ex, { charge: !!m.charge, chargePar: m.charge ? ctx.moi.id : null, chargeLe: m.charge ? Date.now() : null });
+  } else {
+    o = Object.assign({}, ex || {}, { id: id, chantierId: txt(m.chantierId, 80), designation: txt(m.designation, 200), qte: m.qte === '' || m.qte == null ? null : nb(m.qte),
+      unite: txt(m.unite, 10) || 'u', note: txt(m.note, 300), charge: !!m.charge });
+    if (o.charge && !(ex && ex.charge)) { o.chargePar = ctx.moi.id; o.chargeLe = Date.now(); }
+    if (!o.charge) { o.chargePar = null; o.chargeLe = null; }
+    if (!o.designation) throw new Error('Désignation manquante.');
+    if (!ex) o.createdAt = Date.now();
+  }
+  put(ctx, 'materiel', o);
+  return {};
+}
+function aMaterielSupprimer(ctx) { const m = un(ctx, 'materiel', idOk(ctx.req.id)); if (m && !m.supprime) { m.supprime = true; put(ctx, 'materiel', m); } return {}; }
+function aPersonneEnregistrer(ctx) {
+  const p = ctx.req.personne || {}, id = idOk(p.id), ex = un(ctx, 'personnes', id);
+  const o = Object.assign({}, ex || {}, { id: id, nom: txt(p.nom, 80), role: ROLES.indexOf(p.role) >= 0 ? p.role : 'technicien',
+    niveau: txt(p.niveau, 30), binome: txt(p.binome, 80), actif: p.actif !== false });
+  if (!o.nom) throw new Error('Nom manquant.');
+  if (ex && ex.id === ctx.moi.id && !estBureau(o)) throw new Error('Vous ne pouvez pas retirer votre propre accès bureau.');
+  if (!ex) o.createdAt = Date.now();
+  put(ctx, 'personnes', o);
+  log(ctx, ex ? 'Personne modifiée' : 'Personne ajoutée', '', o.nom + ' (' + o.role + ')');
+  return {};
+}
+function aPersonnePin(ctx) {
+  const p = un(ctx, 'personnes', idOk(ctx.req.id));
+  if (!p) throw new Error('Personne introuvable.');
+  definirPin(p.id, String(ctx.req.pin || '').trim());
+  p.pinDefini = true; put(ctx, 'personnes', p);
+  log(ctx, 'Code PIN défini', '', p.nom);
+  return {};
+}
+function aParamsEnregistrer(ctx) {
+  const v = ctx.req.params || {}, sh = feuille('Parametres'), d = sh.getDataRange().getValues();
+  Object.keys(v).forEach(k => {
+    const def = PARAMS_DEFAUT.find(x => x[0] === k); if (!def) return;
+    const val = NUM_PARAMS.indexOf(k) >= 0 ? nb(v[k]) : txt(v[k], 300);
+    let i = d.findIndex(r => String(r[0]).trim() === k);
+    if (i < 0) { sh.appendRow([k, val, def[2]]); d.push([k, val, def[2]]); } else sh.getRange(i + 1, 2).setValue(val);
+  });
+  log(ctx, 'Réglages modifiés', '', '');
+  return { params: lireParams() };
+}
+
+// ---------- données d'exemple (pour essayer) ----------
+function aDemoCharger(ctx) {
+  const auj = aujourdhui(), lun = lundi(auj), D = { demo: true };
+  const T_ = [['Exemple · Marc', 'Confirmé'], ['Exemple · Sofiane', 'Novice'], ['Exemple · Léa', 'Confirmé']].map(x => put(ctx, 'personnes', Object.assign({ id: 'ex' + uid(), nom: x[0], role: 'technicien', niveau: x[1], actif: true }, D)).id);
+  const C = [['Exemple · Rénovation SDB Martin', 'M. Martin', '8 rue du Moulin, 38350 La Mure', 'Marc', 2, 'DE26-0142'],
+    ['Exemple · PAC air/eau SCI Les Prés', 'SCI Les Prés', 'ZA des Prés, 38350 Susville', 'Léa', 5, 'DE26-0150'],
+    ['Exemple · Plomberie neuf 4 logements', 'Promoteur Exemple', 'Lotissement Les Hauts, 38119 Pierre-Châtel', 'Marc', 9, 'DE26-0131']]
+    .map(x => put(ctx, 'chantiers', Object.assign({ id: 'ex' + uid(), nom: x[0], client: x[1], adresse: x[2], chef: x[3], km: x[4], devis: x[5], statut: 'encours' }, D)).id);
+  const now = Date.now();
+  [[C[0], 'manque', 'Raccords à sertir 16 mm (coudes)', 12, 'u', 'bloquant', T_[0], 4, 'signale'], [C[0], 'manque', 'Siphon de sol inox 150', 1, 'u', 'semaine', T_[1], 3, 'livre'],
+    [C[1], 'probleme', 'Évacuation des condensats impossible côté garage', null, 'u', 'semaine', T_[2], 1, 'signale'], [C[2], 'manque', 'Couronne multicouche 20 mm', 2, 'couronne', 'normal', T_[0], 6, 'commande']]
+    .forEach(x => {
+      const at = now - x[7] * 86400000, h = [{ at: at, statut: 'signale', acteur: x[6], note: '' }];
+      if (x[8] !== 'signale') h.push({ at: at + 86400000, statut: 'commande', acteur: ctx.moi.id, note: 'Commandé chez le négoce' });
+      if (x[8] === 'livre') h.push({ at: at + 2 * 86400000, statut: 'livre', acteur: ctx.moi.id, note: 'Déposé au chantier' });
+      put(ctx, 'signalements', Object.assign({ id: 'ex' + uid(), chantierId: x[0], type: x[1], designation: x[2], qte: x[3], unite: x[4], urgence: x[5], techId: x[6], statut: x[8], createdAt: at, histo: h, photos: [], livreLe: x[8] === 'livre' ? at + 2 * 86400000 : null }, D));
+    });
+  [[T_[0], 0, [[C[0], 8, 'Dépose baignoire']]], [T_[0], 1, [[C[0], 5, 'Alimentations'], [C[2], 4, 'Réseau EF/EC lot 2']]], [T_[1], 0, [[C[0], 8, 'Dépose, gravats']]], [T_[2], 0, [['_depot', 1, 'Chargement'], [C[1], 7.5, 'Pose unité extérieure']]]]
+    .forEach(x => {
+      const d = addJours(lun, x[1]); if (d > auj) return;
+      const lignes = x[2].map(l => ({ chantierId: l[0], heures: l[1], note: l[2] })), total = lignes.reduce((a, l) => a + l.heures, 0);
+      put(ctx, 'heures', Object.assign({ id: x[0] + '_' + d, techId: x[0], date: d, lignes: lignes, total: total, panier: total > nb(ctx.params.panierH), envoye: false, valide: false }, D));
+    });
+  put(ctx, 'bons', Object.assign({ id: 'ex' + uid(), type: 'intervention', numero: 'BI-EX-001', chantierId: C[0], client: 'M. Martin', adresse: '8 rue du Moulin, 38350 La Mure', date: auj, techIds: [T_[0]], heures: 1.5, km: 2,
+    travaux: 'Remplacement du siphon de lavabo existant (fuite), reprise du joint de la bonde.', pieces: [{ designation: 'Siphon lavabo à culot démontable', ref: 'Nicoll 0201066', qte: 1, unite: 'u', photo: null, pa: 7.4 }],
+    reserves: '', signataire: '', signature: null, statut: 'brouillon', createdAt: now }, D));
+  [['Tube multicouche 16 mm', 50, 'm'], ['Raccords à sertir 16 mm', 30, 'u'], ['Receveur extra-plat 90×120', 1, 'u'], ['Mitigeur thermostatique douche', 1, 'u']]
+    .forEach((x, i) => put(ctx, 'materiel', Object.assign({ id: 'ex' + uid(), chantierId: C[0], designation: x[0], qte: x[1], unite: x[2], charge: i < 2, chargePar: i < 2 ? T_[0] : null, chargeLe: i < 2 ? now : null }, D)));
+  log(ctx, 'Exemples chargés', '', '3 techniciens, 3 chantiers');
+  return {};
+}
+function aDemoEffacer(ctx) {
+  let n = 0;
+  Object.keys(COLL).forEach(coll => objets(ctx, coll).forEach(o => { if (o.demo && !o.supprime) { o.supprime = true; put(ctx, coll, o); n++; } }));
+  log(ctx, 'Exemples effacés', '', n + ' éléments');
+  return { n: n };
+}
+function lundi(s) { const d = new Date(s + 'T12:00:00Z'); const k = (d.getUTCDay() + 6) % 7; d.setUTCDate(d.getUTCDate() - k); return d.toISOString().slice(0, 10); }
+
+// =====================================================================
+// Menu du Google Sheet (pour le propriétaire du compte)
+// =====================================================================
+function onOpen() {
+  SpreadsheetApp.getUi().createMenu('Suivi chantiers')
+    .addItem('1. Installer les onglets', 'menuInstaller')
+    .addItem('2. Ajouter une personne du bureau (avec son code PIN)', 'menuBureau')
+    .addItem('3. Changer le code PIN de quelqu\'un', 'menuPin')
+    .addSeparator()
+    .addItem('Sauvegarder maintenant (copie Excel dans Drive)', 'menuSauvegarder')
+    .addItem('Activer la sauvegarde automatique (chaque lundi)', 'menuSauvegardeAuto')
+    .addToUi();
+}
+function installerOnglets() {
+  const ss = SpreadsheetApp.getActive();
+  const tous = {};
+  Object.keys(COLL).forEach(k => { tous[COLL[k].onglet] = COLL[k].cols.concat(['maj', 'json']); });
+  Object.keys(AUTRES_ONGLETS).forEach(k => { tous[k] = AUTRES_ONGLETS[k]; });
+  Object.keys(tous).forEach(nom => {
+    let sh = ss.getSheetByName(nom);
+    if (!sh) sh = ss.insertSheet(nom);
+    sh.getRange(1, 1, 1, tous[nom].length).setValues([tous[nom]]).setFontWeight('bold');
+    sh.setFrozenRows(1);
+    sh.getRange('A:A').setNumberFormat('@');
+  });
+  ['Feuille 1', 'Feuille1', 'Sheet1'].forEach(nom => { const sh = ss.getSheetByName(nom); if (sh && sh.getLastRow() <= 1 && ss.getSheets().length > 1) ss.deleteSheet(sh); });
+  const sh = feuille('Parametres'), d = sh.getDataRange().getValues(), deja = {};
+  d.forEach(r => { deja[String(r[0]).trim()] = 1; });
+  const nv = PARAMS_DEFAUT.filter(p => !deja[p[0]]);
+  if (nv.length) sh.getRange(sh.getLastRow() + 1, 1, nv.length, 3).setValues(nv);
+  const props = PropertiesService.getScriptProperties();
+  if (!props.getProperty('SEL')) props.setProperty('SEL', Utilities.getUuid());
+  dossierPhotos();
+}
+function menuInstaller() {
+  installerOnglets();
+  SpreadsheetApp.getUi().alert('Onglets installés ✔\n\nÉtape suivante : menu Suivi chantiers > 2. Ajouter une personne du bureau.');
+}
+function menuBureau() {
+  const ui = SpreadsheetApp.getUi();
+  const r1 = ui.prompt('Personne du bureau', 'Prénom et nom :', ui.ButtonSet.OK_CANCEL);
+  if (r1.getSelectedButton() !== ui.Button.OK || !r1.getResponseText().trim()) return;
+  const r2 = ui.prompt('Code PIN de ' + r1.getResponseText().trim(), 'Exactement 6 chiffres. Il n\'est affiché nulle part : notez-le sur papier.', ui.ButtonSet.OK_CANCEL);
+  if (r2.getSelectedButton() !== ui.Button.OK) return;
+  const ctx = { cache: {}, out: {}, journal: [], moi: null };
+  const id = 'p' + uid();
+  try { definirPin(id, r2.getResponseText().trim()); } catch (e) { ui.alert(e.message); return; }
+  put(ctx, 'personnes', { id: id, nom: txt(r1.getResponseText(), 80), role: 'bureau', actif: true, pinDefini: true, createdAt: Date.now() });
+  ctx.journal.push(['Personne du bureau ajoutée', '', r1.getResponseText().trim()]); ecrireJournal(ctx);
+  ui.alert('Ajouté ✔\n\nCette personne peut se connecter à l\'appli avec son code. Les techniciens s\'ajoutent ensuite depuis l\'appli (Équipe).');
+}
+function menuPin() {
+  const ui = SpreadsheetApp.getUi(), ctx = { cache: {}, out: {}, journal: [], moi: null };
+  const ps = objets(ctx, 'personnes').filter(p => !p.supprime);
+  if (!ps.length) { ui.alert('Personne dans l\'onglet Personnes.'); return; }
+  const r1 = ui.prompt('Changer un code PIN', 'Nom exact de la personne :\n' + ps.map(p => '• ' + p.nom).join('\n'), ui.ButtonSet.OK_CANCEL);
+  if (r1.getSelectedButton() !== ui.Button.OK) return;
+  const p = ps.find(x => x.nom.toLowerCase() === r1.getResponseText().trim().toLowerCase());
+  if (!p) { ui.alert('Nom introuvable.'); return; }
+  const r2 = ui.prompt('Nouveau code PIN de ' + p.nom, 'Exactement 6 chiffres.', ui.ButtonSet.OK_CANCEL);
+  if (r2.getSelectedButton() !== ui.Button.OK) return;
+  try { definirPin(p.id, r2.getResponseText().trim()); } catch (e) { ui.alert(e.message); return; }
+  p.pinDefini = true; put(ctx, 'personnes', p);
+  ctx.journal.push(['Code PIN changé', '', p.nom]); ecrireJournal(ctx);
+  ui.alert('Code changé ✔ (ses téléphones devront retaper le nouveau code).');
+}
+
+// ---------- sauvegarde : copie Excel (.xlsx) dans un dossier Drive ----------
+function sauvegarder() {
+  const ss = SpreadsheetApp.getActive(), props = PropertiesService.getScriptProperties();
+  let dossier = null; const id = props.getProperty('DOSSIER_SAUVEGARDES');
+  if (id) { try { dossier = DriveApp.getFolderById(id); } catch (e) { dossier = null; } }
+  if (!dossier) { dossier = DriveApp.createFolder('Suivi chantiers PSD – sauvegardes'); props.setProperty('DOSSIER_SAUVEGARDES', dossier.getId()); }
+  const url = 'https://docs.google.com/spreadsheets/d/' + ss.getId() + '/export?format=xlsx';
+  const blob = UrlFetchApp.fetch(url, { headers: { Authorization: 'Bearer ' + ScriptApp.getOAuthToken() } }).getBlob();
+  blob.setName('Suivi chantiers ' + Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd') + '.xlsx');
+  dossier.createFile(blob);
+  return dossier.getName();
+}
+function menuSauvegarder() { const n = sauvegarder(); SpreadsheetApp.getUi().alert('Copie Excel enregistrée dans le dossier Drive « ' + n + ' » ✔'); }
+function menuSauvegardeAuto() {
+  ScriptApp.getProjectTriggers().filter(t => t.getHandlerFunction() === 'sauvegarder').forEach(t => ScriptApp.deleteTrigger(t));
+  ScriptApp.newTrigger('sauvegarder').timeBased().onWeekDay(ScriptApp.WeekDay.MONDAY).atHour(6).create();
+  SpreadsheetApp.getUi().alert('Sauvegarde automatique activée ✔\n\nChaque lundi vers 6 h, une copie Excel part dans le dossier Drive « Suivi chantiers PSD – sauvegardes ».\nAvec « Google Drive pour ordinateur », ce dossier se recopie aussi sur le PC du bureau.');
+}

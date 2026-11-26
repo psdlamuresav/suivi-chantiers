@@ -1,0 +1,6 @@
+# Jamais d'identifiants dans le dépôt public
+.clasprc.json
+.clasp.json
+apps-script/.clasp.json
+node_modules/
+*.log

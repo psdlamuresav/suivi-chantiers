@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="fr" data-theme="auto">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Suivi chantiers PSD</title>
+<meta name="theme-color" content="#2C55A0">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Chantiers PSD">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="img/icone-192.png">
+<link rel="apple-touch-icon" href="img/icone-180.png">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header class="top"><div class="top-in">
+  <img class="logo" src="img/logo-psd.png" alt="PSD">
+  <span class="brandname">Suivi chantiers</span>
+  <nav class="side" id="side" aria-label="Menu"></nav>
+  <button type="button" class="sync" id="sync" title="Mettre à jour"><span class="dot"></span><span>À jour</span></button>
+</div></header>
+<main id="view" tabindex="-1"></main>
+<nav class="bottom" id="bottom" aria-label="Menu"></nav>
+<div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+<div class="overlay" id="login" hidden></div>
+<script src="lib/jspdf.umd.min.js" defer></script>
+<script src="lib/jspdf.plugin.autotable.min.js" defer></script>
+<script src="lib/xlsx.full.min.js" defer></script>
+<script src="config.js" defer></script>
+<script src="app.js" defer></script>
+<script src="outils.js" defer></script>
+<script src="vues.js" defer></script>
+</body>
+</html>
