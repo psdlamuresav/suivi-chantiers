@@ -249,7 +249,7 @@ function vBon() {
   <div class="card"><div class="row between"><div><h1>${b.type === 'pv' ? 'PV de réception' : "Bon d'intervention"} <span class="mono muted" style="font-size:15px">${esc(b.numero)}</span></h1>
     <p class="muted small">${esc(fdateL(b.date))} · ${esc((b.techIds || []).map(techName).join(', '))}</p></div>
     <div class="row">${b.statut === 'signe' ? chip('Signé', 'ok') : chip('Brouillon', 'warn')}${attente(b)}</div></div>
-    <div class="row">${editable ? `<button data-act="editBon">Modifier / faire signer</button>` : ''}<button class="primary" data-act="pdfBon">${ico('download')} PDF</button>${bur ? `<button data-act="sageBon">Export Sage (.xls)</button>` : ''}</div>
+    <div class="row">${editable ? `<button data-act="editBon">Modifier / faire signer</button>` : ''}<button class="primary" data-act="pdfBon">${ico('download')} PDF</button>${bur ? `<span class="row" style="gap:6px"><select id="sage-taux" aria-label="Taux de main d'œuvre" style="width:auto"><option value="sav" ${b.chantierId ? '' : 'selected'}>Main d'œuvre SAV (${fq(R().mo_sav)} € HT/h)</option><option value="plomb" ${b.chantierId ? 'selected' : ''}>Main d'œuvre plomberie (${fq(R().mo_plomb)} € HT/h)</option></select><button data-act="sageBon">Export Sage (.xls)</button></span>` : ''}</div>
     <div class="grid"><div><span class="small muted">Chantier</span><div>${b.chantierId ? `<a href="#chantier" data-act="ouvrirChantier" data-id="${esc(b.chantierId)}">${esc(chName(b.chantierId))}</a>` : '—'}</div></div><div><span class="small muted">Client</span><div>${esc(b.client || '—')}</div></div>
       <div><span class="small muted">Adresse</span><div>${esc(b.adresse || '—')}</div></div><div><span class="small muted">Heures sur place</span><div class="mono">${fhm(b.heures)}</div></div><div><span class="small muted">Déplacement</span><div class="mono">${fq(b.km)} km</div></div></div>
     <div><span class="small muted">${b.type === 'pv' ? 'Travaux réceptionnés' : 'Travaux réalisés'}</span><p style="white-space:pre-wrap">${esc(b.travaux || '—')}</p></div>
@@ -259,7 +259,7 @@ function vBon() {
     <td class="n">${bur ? `<input type="number" min="0" step="any" data-pq="${i}" value="${esc(p.qte ?? '')}" style="width:72px;text-align:right" aria-label="Quantité">` : fq(p.qte)} ${esc(p.unite || '')}</td>
     <td>${p.photo ? `<span class="ph" style="width:52px;height:52px">${imgPhoto(p.photo, 'Étiquette')}</span>` : ''}</td>
     ${bur ? `<td class="n"><input type="number" min="0" step="0.01" style="width:100px;text-align:right" data-pa="${i}" value="${esc(p.pa ?? '')}" placeholder="à compléter" aria-label="Prix d'achat HT"></td>` : ''}</tr>`).join('')}</tbody></table></div>
-    ${bur ? `<p class="tiny muted">Le prix d'achat sert à l'export Sage (prix de vente = achat × frais généraux × bénéfice, réglés dans Équipe).</p>` : ''}` : `<p class="muted">Aucune pièce.</p>`}</div>
+    ${bur ? `<p class="tiny muted">Le prix d'achat sert à l'export Sage, qui en déduit tout seul le prix de vente.</p>` : ''}` : `<p class="muted">Aucune pièce.</p>`}</div>
   <div class="card"><h2>${b.type === 'pv' ? 'Réserves' : 'Observations'}</h2><p style="white-space:pre-wrap">${esc(b.reserves || 'Aucune')}</p></div>
   <div class="card"><h2>Signature du client</h2>${b.signature ? `<img class="sigimg" data-photo="${esc(b.signature)}" alt="Signature du client"><p>${esc(b.signataire)} · <span class="muted">${fdt(b.signeLe)}</span></p>` : `<p class="muted">Pas encore signé.</p>`}</div>
   ${bur ? `<div>${S.confirm === 'bon' + b.id ? `<div class="confirm">Supprimer ce bon ? C'est définitif. <button class="sm" data-act="delBonYes" data-id="${esc(b.id)}">Oui, supprimer</button><button class="sm" data-act="cancelConfirm">Non</button></div>` : `<button class="ghost danger" data-act="delBon" data-id="${esc(b.id)}">Supprimer ce bon</button>`}</div>` : ''}`;
@@ -315,7 +315,12 @@ function vReglages() {
   return `<h1>Réglages</h1>
   <div class="card"><h2>Thème</h2><div class="seg" id="themes">${[['auto', 'Comme le téléphone'], ['light', 'Clair'], ['dark', 'Sombre']].map(([v, l]) => `<label><input type="radio" name="theme" value="${v}" ${th === v ? 'checked' : ''}>${l}</label>`).join('')}</div>
     <p class="tiny muted">« Comme le téléphone » suit le réglage clair / sombre de l'iPhone ou de l'Android (et passe en sombre le soir si le téléphone le fait). Ce choix ne concerne que ce téléphone.</p></div>
-  ${p.role === 'chef' ? `<div class="card"><h2>Affichage</h2><div class="seg">${[['terrain', 'Terrain (mes heures, mes bons)'], ['bureau', 'Bureau (suivi de l\'équipe)']].map(([v, l]) => `<label><input type="radio" name="mode" value="${v}" ${S.mode === v ? 'checked' : ''}>${l}</label>`).join('')}</div></div>` : ''}
+  ${p.role === 'chef' || estAdmin() ? `<div class="card"><h2>${estAdmin() ? "Voir l'appli comme…" : 'Affichage'}</h2><div class="seg">${[['terrain', estAdmin() ? 'Terrain (technicien, chef sur le chantier)' : 'Terrain (mes heures, mes bons)'], ['bureau', 'Bureau (suivi de l\'équipe)']].map(([v, l]) => `<label><input type="radio" name="mode" value="${v}" ${S.mode === v ? 'checked' : ''}>${l}</label>`).join('')}</div>
+    ${estAdmin() ? `<p class="tiny muted">Pour essayer l'appli comme un technicien : passez en « Terrain ». Ce que vous saisissez reste à votre nom. Pour revenir, Réglages > Bureau.</p>` : ''}</div>` : ''}
+  ${estAdmin() ? `<div class="card"><h2>Administration</h2>
+    <p class="small">Vous êtes administrateur : vous seul(e) pouvez nommer d'autres administrateurs, changer les réglages des heures et de l'export Sage, et gérer les fiches du bureau et des chefs d'équipe.</p>
+    <div class="row"><button class="sm" data-act="demo">Charger des exemples</button><button class="sm" data-act="demoOff">Effacer les exemples</button><a class="btn sm" href="#${terrain() ? 'reglages' : 'equipe'}" ${terrain() ? 'data-act="allerBureauEquipe"' : ''}>Équipe et réglages</a></div>
+    <p class="tiny muted">Les exemples sont des chantiers, signalements et heures fictifs (marqués « Exemple ») pour essayer sans risque ; « Effacer » ne retire qu'eux.</p></div>` : ''}
   <div class="card"><h2>Mon compte</h2><div class="row"><div class="avatar">${esc(initiales(p.nom))}</div><div class="grow"><b>${esc(p.nom)}</b><div class="small muted">${{ technicien: 'Technicien', chef: "Chef d'équipe", bureau: 'Bureau' }[p.role] || p.role}</div></div></div>
     <div><button class="sm" data-act="logout">Se déconnecter de ce téléphone</button></div></div>
   <div class="card"><h2>Envoi des données</h2>
@@ -358,8 +363,8 @@ function vSignalements() {
     <select id="fChant" aria-label="Filtrer par chantier" style="width:auto"><option value="">Tous les chantiers</option>${L('chantiers').map(c => `<option value="${esc(c.id)}" ${S.fChantier === c.id ? 'selected' : ''}>${esc(c.nom)}</option>`).join('')}</select></div></div>
   <div class="kpis"><div class="kpi${open.length ? ' alert' : ''}"><div class="v">${open.length}</div><div class="l">Ouverts</div></div><div class="kpi${bloq ? ' alert' : ''}"><div class="v">${bloq}</div><div class="l">Bloquants</div></div>
     <div class="kpi${late ? ' alert' : ''}"><div class="v">${late}</div><div class="l">Non traités depuis +2 j</div></div><div class="kpi${soon ? ' alert' : ''}"><div class="v">${soon}</div><div class="l">Passage dans 48 h, pas livré</div></div></div>
-  ${!L('chantiers').length && !L('personnes').filter(p => p.role !== 'bureau').length ? `<div class="empty"><h2>Bienvenue</h2><p>Ajoutez l'équipe (Équipe) et les chantiers (Chantiers), ou chargez des exemples pour essayer.</p><button class="primary" data-act="demo">Charger des exemples</button></div>` : ''}
-  ${demo ? `<div class="card tint row between"><span class="small">Des données d'exemple sont affichées.</span><button class="sm" data-act="demoOff">Effacer les exemples</button></div>` : ''}
+  ${!L('chantiers').length && !L('personnes').filter(p => p.role !== 'bureau').length ? `<div class="empty"><h2>Bienvenue</h2><p>Ajoutez l'équipe (Équipe) et les chantiers (Chantiers)${estAdmin() ? ', ou chargez des exemples pour essayer' : ''}.</p>${estAdmin() ? '<button class="primary" data-act="demo">Charger des exemples</button>' : ''}</div>` : ''}
+  ${demo && estAdmin() ? `<div class="card tint row between"><span class="small">Des données d'exemple sont affichées.</span><button class="sm" data-act="demoOff">Effacer les exemples</button></div>` : ''}
   ${list.length ? Object.keys(groups).map(k => `<section class="stack"><div class="sect"><h2>${k === '_autre' ? 'Autre chantier' : `<a href="#chantier" data-act="ouvrirChantier" data-id="${esc(k)}" style="color:inherit">${esc(chName(k))}</a>`}</h2><span class="small faint">${groups[k].length}</span></div>${groups[k].map(s => sigCard(s, true)).join('')}</section>`).join('')
     : `<div class="empty"><p>${S.filtre === 'ouverts' ? 'Rien en attente : tout ce qui a été signalé est clos.' : 'Aucun signalement dans ce filtre.'}</p></div>`}`;
 }
@@ -440,34 +445,38 @@ function vChantiers() {
 function vEquipe() {
   const r = R(), P = L('personnes').sort((a, b) => (a.actif === false) - (b.actif === false) || a.nom.localeCompare(b.nom));
   const role = x => ({ technicien: 'Technicien', chef: "Chef d'équipe", bureau: 'Bureau' }[x] || x);
+  const peutModifier = p => estAdmin() || p.id === S.moi.id || (!p.admin && p.role === 'technicien');
   return `<h1>Équipe & réglages</h1>
   <div class="card"><h2>L'équipe</h2>
     <div class="list">${P.map(p => `<div class="li"><div class="avatar" style="width:36px;height:36px;font-size:13px">${esc(initiales(p.nom))}</div><div class="grow"><div class="t">${esc(p.nom)}</div><div class="small muted">${role(p.role)}${p.niveau ? ' · ' + esc(p.niveau) : ''}${p.binome ? ' · binôme : ' + esc(prenom(techName(p.binome))) : ''}</div></div>
-      ${p.actif === false ? chip('Inactif') : p.pinDefini ? chip('Code PIN ✓', 'ok') : chip('Pas de code PIN', 'warn')}<button class="sm" data-act="persEdit" data-id="${esc(p.id)}">Modifier</button></div>
+      ${p.admin ? chip('Admin', 'brand') : ''}${p.actif === false ? chip('Inactif') : p.pinDefini ? chip('Code PIN ✓', 'ok') : chip('Pas de code PIN', 'warn')}${peutModifier(p) ? `<button class="sm" data-act="persEdit" data-id="${esc(p.id)}">Modifier</button>` : ''}</div>
       ${S.confirm === 'pers' + p.id ? formPersonne(p) : ''}`).join('')}</div>
     ${S.confirm === 'persNew' ? formPersonne(null) : `<div><button class="sm primary" data-act="persNew">+ Ajouter une personne</button></div>`}
-    <p class="tiny muted">Chaque personne a son propre code PIN à 6 chiffres. Il est tapé ici une fois, puis gardé chiffré sur le serveur : il n'est affiché nulle part. Un technicien désactivé garde son historique.</p></div>
-  <form class="card" id="fRegles"><h2>Heures</h2><div class="grid">
+    <p class="tiny muted">Chaque personne a son propre code PIN à 6 chiffres. Il est tapé ici une fois, puis gardé chiffré sur le serveur : il n'est affiché nulle part. Un technicien désactivé garde son historique.${estAdmin() ? '' : " Les fiches du bureau et des chefs d'équipe se gèrent par un administrateur."}</p></div>
+  ${estAdmin() ? '' : `<div class="card"><h2>Réglages</h2><p class="small">Heures : ${fq(r.base)} h normales, majorées à 25 % jusqu'à ${fq(r.seuil25)} h, panier au-delà de ${fq(r.panierH)} h par jour, date limite le ${r.butoir} du mois suivant.<br>Export Sage : main d'œuvre SAV ${fq(r.mo_sav)} € HT/h, plomberie ${fq(r.mo_plomb)} € HT/h, déplacement ${fq(r.km_pv)} € HT/km.</p><p class="tiny muted">Seul un administrateur peut les modifier.</p></div>`}
+  ${!estAdmin() ? '' : `<form class="card" id="fRegles"><h2>Heures</h2><div class="grid">
     <label class="f">Heures normales / semaine<input id="r-base" type="number" step="0.5" value="${r.base}"></label>
     <label class="f">Majorées 25 % jusqu'à<input id="r-s25" type="number" step="0.5" value="${r.seuil25}"></label>
     <label class="f">Panier si journée de plus de (h)<input id="r-pan" type="number" step="0.5" value="${r.panierH}"></label>
     <label class="f">Date limite (jour du mois suivant)<input id="r-but" type="number" min="1" max="28" value="${r.butoir}"></label></div>
     <p class="tiny muted">Après la date limite, le mois précédent est verrouillé : un technicien qui voit une erreur la signale, et le bureau accepte (la semaine se rouvre) ou refuse.</p>
     <h2>Déplacements</h2><label class="f">Adresse du siège (départ des km)<input id="r-siege" value="${esc(r.siege)}"></label>
-    <h2>Export Sage (format DPGF)</h2><p class="tiny muted">Repris du fichier d'import Sage du Drive. Prix de vente = déboursé × (1 + frais généraux) × (1 + bénéfice).</p>
-    <div class="grid"><label class="f">Frais généraux %<input id="r-fg" type="number" step="0.01" value="${r.tauxFG}"></label><label class="f">Main d'œuvre : déboursé €/h<input id="r-mod" type="number" step="0.0001" value="${r.mo_deb}"></label>
-    <label class="f">Main d'œuvre : bénéfice %<input id="r-mob" type="number" step="0.0001" value="${r.mo_ben}"></label><label class="f">Km : déboursé €<input id="r-kmd" type="number" step="0.01" value="${r.km_deb}"></label>
-    <label class="f">Km : bénéfice %<input id="r-kmb" type="number" step="0.01" value="${r.km_ben}"></label><label class="f">Pièces : bénéfice %<input id="r-pb" type="number" step="0.01" value="${r.piece_ben}"></label></div>
-    <div><button class="primary" type="submit">Enregistrer les réglages</button></div></form>`;
+    <h2>Export Sage : prix de vente HT</h2>
+    <div class="grid"><label class="f">Main d'œuvre SAV (€ HT / h)<input id="r-mos" type="number" step="0.01" value="${r.mo_sav}"></label>
+    <label class="f">Main d'œuvre plomberie (€ HT / h)<input id="r-mop" type="number" step="0.01" value="${r.mo_plomb}"></label>
+    <label class="f">Déplacement (€ HT / km)<input id="r-km" type="number" step="0.01" value="${r.km_pv}"></label></div>
+    <p class="tiny muted">Ce sont les prix que Sage affichera. Le calcul interne (frais généraux ${fq(r.tauxFG)} %, bénéfice ${fq(r.benef)} %) est fait tout seul ; le prix des pièces part du prix d'achat saisi sur le bon.</p>
+    <div><button class="primary" type="submit">Enregistrer les réglages</button></div></form>`}`;
 }
 function formPersonne(p) {
   p = p || {};
   return `<form class="card flat" id="fPers" data-id="${esc(p.id || '')}"><div class="grid">
     <label class="f">Prénom et nom<input id="p-nom" value="${esc(p.nom || '')}"></label>
-    <label class="f">Rôle<select id="p-role">${[['technicien', 'Technicien'], ['chef', "Chef d'équipe (terrain + bureau)"], ['bureau', 'Bureau']].map(([v, l]) => `<option value="${v}" ${p.role === v ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
+    <label class="f">Rôle<select id="p-role">${[['technicien', 'Technicien'], ['chef', "Chef d'équipe (terrain + bureau)"], ['bureau', 'Bureau']].filter(([v]) => estAdmin() || v === 'technicien' || v === p.role).map(([v, l]) => `<option value="${v}" ${p.role === v ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
     <label class="f">Niveau<select id="p-niv">${['', 'Confirmé', 'Novice', 'Apprenti'].map(n => `<option ${p.niveau === n ? 'selected' : ''}>${n}</option>`).join('')}</select></label>
     <label class="f">Binôme habituel<select id="p-bin"><option value="">—</option>${techs().filter(t => t.id !== p.id).map(t => `<option value="${esc(t.id)}" ${p.binome === t.id ? 'selected' : ''}>${esc(t.nom)}</option>`).join('')}</select></label>
     ${p.id ? `<label class="f">État<select id="p-act"><option value="1">Actif</option><option value="0" ${p.actif === false ? 'selected' : ''}>Désactivé</option></select></label>` : ''}</div>
+    ${estAdmin() ? `<label class="check" style="border:0"><input type="checkbox" id="p-admin" ${p.admin ? 'checked' : ''} ${p.id === S.moi.id ? 'disabled' : ''}><div class="grow"><div class="t">Administrateur</div><div class="tiny muted">${p.id === S.moi.id ? 'Vos propres droits ne peuvent être retirés que par un autre administrateur.' : 'Peut nommer des administrateurs, changer les réglages et gérer les fiches du bureau.'}</div></div></label>` : ''}
     <div class="row"><button class="primary sm" type="submit">${p.id ? 'Enregistrer' : 'Ajouter'}</button><button type="button" class="sm ghost" data-act="cancelConfirm">Annuler</button></div>
     ${p.id ? `<div class="row"><input id="p-pin" type="password" inputmode="numeric" autocomplete="new-password" maxlength="6" placeholder="Nouveau code PIN (6 chiffres)" style="width:240px"><button type="button" class="sm" data-act="persPin" data-id="${esc(p.id)}">Définir le code PIN</button></div>
       <p class="tiny muted">Choisissez le code avec la personne, ou laissez-la le taper. Demande du réseau. Le changer déconnecte ses téléphones.</p>` : ''}</form>`;
@@ -554,7 +563,7 @@ document.addEventListener('click', async e => {
       return kmVers(adr, 'depuis le chantier précédent');
     }
     case 'pdfBon': return OUTILS.pdfBon(byId('bons', S.sel));
-    case 'sageBon': { const x = byId('bons', S.sel); await OUTILS.sageBon(x); if (!x.exporte) envoyer('bon_exporte', { id: x.id }); return; }
+    case 'sageBon': { const x = byId('bons', S.sel); await OUTILS.sageBon(x, ($('sage-taux') || {}).value); if (!x.exporte) envoyer('bon_exporte', { id: x.id }); return; }
     case 'delBon': S.confirm = 'bon' + id; return render();
     case 'delBonYes': S.confirm = null; envoyer('bon_supprimer', { id }, 'Bon supprimé'); location.hash = '#bons'; return;
     case 'cancelConfirm': S.confirm = null; return render();
@@ -571,10 +580,11 @@ document.addEventListener('click', async e => {
     case 'persPin': {
       const pin = ($('p-pin')?.value || '').trim();
       if (!/^\d{6}$/.test(pin)) { toast('Le code PIN doit faire exactement 6 chiffres.', true); return; }
-      try { const r = await api('personne_pin', { id, pin }); $('p-pin').value = ''; if (!r.ok) return toast(r.erreur, true); toast('Code PIN enregistré'); synchroniser(true); }
+      try { const r = await api('personne_pin', { id, pin }); $('p-pin').value = ''; if (!r.ok) return toast(r.erreur, true); toast('Code PIN enregistré'); await synchroniser(true); S.confirm = null; render(); }
       catch (x) { toast('Définir un code demande du réseau.', true); }
       return;
     }
+    case 'allerBureauEquipe': e.preventDefault(); localStorage.setItem('mode', 'bureau'); S.mode = 'bureau'; S.draft = null; location.hash = '#equipe'; return;
     case 'journalMaj': S.journal = null; return render();
     case 'syncNow': await synchroniser(true); toast(S.net === 'off' ? 'Pas de réseau pour le moment' : 'À jour'); return render();
     case 'echecsVider': S.echecs = []; persister(); return render();
@@ -627,12 +637,13 @@ document.addEventListener('submit', e => {
   if (f.id === 'fPers') {
     const nom = $('p-nom').value.trim(); if (!nom) { toast('Nom manquant.', true); return; }
     const ex = byId('personnes', f.dataset.id) || {};
-    const personne = Object.assign({}, ex, { id: f.dataset.id || 'p' + uid(), nom, role: $('p-role').value, niveau: $('p-niv').value, binome: $('p-bin').value, actif: $('p-act') ? $('p-act').value === '1' : true });
+    const personne = Object.assign({}, ex, { id: f.dataset.id || 'p' + uid(), nom, role: $('p-role').value, niveau: $('p-niv').value, binome: $('p-bin').value, actif: $('p-act') ? $('p-act').value === '1' : true, admin: $('p-admin') ? $('p-admin').checked : !!ex.admin });
     envoyer('personne_enregistrer', { personne }, f.dataset.id ? 'Enregistré' : 'Ajouté : définissez maintenant son code PIN (Modifier)'); S.confirm = null; return render();
   }
   if (f.id === 'fRegles') {
     const g = i => num($(i).value);
-    envoyer('params_enregistrer', { params: { base: g('r-base'), seuil25: g('r-s25'), panierH: g('r-pan'), butoir: g('r-but') || 3, siege: $('r-siege').value.trim(), tauxFG: g('r-fg'), mo_deb: g('r-mod'), mo_ben: g('r-mob'), km_deb: g('r-kmd'), km_ben: g('r-kmb'), piece_ben: g('r-pb') } }, 'Réglages enregistrés');
+    envoyer('params_enregistrer', { params: { base: g('r-base'), seuil25: g('r-s25'), panierH: g('r-pan'), butoir: g('r-but') || 3, siege: $('r-siege').value.trim(), mo_sav: g('r-mos'), mo_plomb: g('r-mop'), km_pv: g('r-km') } }, 'Réglages enregistrés');
+    render();
   }
 });
 

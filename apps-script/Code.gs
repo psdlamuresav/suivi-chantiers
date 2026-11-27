@@ -15,7 +15,7 @@
  */
 
 // Numéro de version : augmenté à CHAQUE modification de ce fichier.
-const VERSION = '1.0';
+const VERSION = '1.1';
 
 const COLL = {
   personnes: { onglet: 'Personnes', cols: ['id', 'nom', 'role', 'niveau', 'binome', 'actif'],
@@ -44,14 +44,15 @@ const PARAMS_DEFAUT = [
   ['panierH', 6, 'un panier par journée de plus de (h)'],
   ['butoir', 3, 'date limite des heures : jour du mois suivant'],
   ['siege', '68 rue des Alpes, 38350 La Mure', 'adresse de départ pour les km'],
+  // Export Sage : la main d'œuvre et le km sont des prix de vente HT fixes ; frais généraux et bénéfice
+  // servent seulement à recalculer le déboursé à l'envers (et le prix des pièces à partir du prix d'achat).
+  ['mo_sav', 70, 'Sage : main d\'oeuvre SAV, prix de vente HT €/h'],
+  ['mo_plomb', 60, 'Sage : main d\'oeuvre plomberie, prix de vente HT €/h'],
+  ['km_pv', 1.35, 'Sage : déplacement, prix de vente HT €/km'],
   ['tauxFG', 25, 'Sage : frais généraux %'],
-  ['mo_deb', 36.9231, 'Sage : main d\'oeuvre déboursé €/h'],
-  ['mo_ben', 51.6667, 'Sage : main d\'oeuvre bénéfice %'],
-  ['km_deb', 0.83, 'Sage : km déboursé €'],
-  ['km_ben', 30, 'Sage : km bénéfice %'],
-  ['piece_ben', 30, 'Sage : pièces bénéfice %'],
+  ['benef', 30, 'Sage : bénéfice %'],
 ];
-const NUM_PARAMS = ['base', 'seuil25', 'panierH', 'butoir', 'tauxFG', 'mo_deb', 'mo_ben', 'km_deb', 'km_ben', 'piece_ben'];
+const NUM_PARAMS = ['base', 'seuil25', 'panierH', 'butoir', 'mo_sav', 'mo_plomb', 'km_pv', 'tauxFG', 'benef'];
 
 const ROLES = ['technicien', 'chef', 'bureau'];      // chef = technicien qui a aussi l'accès bureau
 const DUREE_JETON = 90 * 24 * 3600 * 1000;           // une connexion reste valable 90 jours
@@ -81,9 +82,9 @@ const ACTIONS = {
   materiel_supprimer: { b: 1, e: 1, fn: aMaterielSupprimer },
   personne_enregistrer: { b: 1, e: 1, fn: aPersonneEnregistrer },
   personne_pin: { b: 1, e: 1, fn: aPersonnePin },
-  params_enregistrer: { b: 1, e: 1, fn: aParamsEnregistrer },
-  demo_charger: { b: 1, e: 1, fn: aDemoCharger },
-  demo_effacer: { b: 1, e: 1, fn: aDemoEffacer },
+  params_enregistrer: { a: 1, e: 1, fn: aParamsEnregistrer },
+  demo_charger: { a: 1, e: 1, fn: aDemoCharger },
+  demo_effacer: { a: 1, e: 1, fn: aDemoEffacer },
 };
 
 // =====================================================================
@@ -104,6 +105,7 @@ function traiter(req) {
   const auth = authentifier(req);
   ctx.moi = auth.moi; ctx.auth = auth; ctx.bureau = estBureau(auth.moi);
   if (def.b && !ctx.bureau) throw new Error('Réservé au bureau.');
+  if (def.a && !estAdmin(auth.moi)) throw new Error('Réservé à l\'administrateur.');
   // Une opération déjà faite (renvoyée par la file d'attente du téléphone) n'est pas refaite
   const cache = CacheService.getScriptCache();
   const cleOp = req.opId ? 'op_' + String(req.opId).slice(0, 80) : '';
@@ -123,6 +125,21 @@ function traiter(req) {
 
 function estBureau(p) { return !!p && (p.role === 'bureau' || p.role === 'chef'); }
 function estTech(p) { return !!p && (p.role === 'technicien' || p.role === 'chef'); }
+function estAdmin(p) { return !!p && p.admin === true && p.actif !== false && !p.supprime; }
+function aucunAdmin(ctx) { return !objets(ctx, 'personnes').some(estAdmin); }
+
+/** Tant qu'il n'y a aucun administrateur, la première personne du bureau qui se connecte le devient. */
+function premierAdmin(ctx) {
+  if (!ctx.moi || ctx.moi.role !== 'bureau' || ctx.moi.admin || !aucunAdmin(ctx)) return;
+  const lock = LockService.getScriptLock(); lock.waitLock(10000);
+  try {
+    ctx.cache = {};
+    if (!aucunAdmin(ctx)) return;
+    const o = Object.assign({}, un(ctx, 'personnes', ctx.moi.id), { admin: true });
+    put(ctx, 'personnes', o); ctx.moi = o;
+    log(ctx, 'Administrateur', '', o.nom + ' (premier administrateur)'); ecrireJournal(ctx); ctx.journal = [];
+  } finally { lock.releaseLock(); }
+}
 
 // =====================================================================
 // Codes PIN et jetons (même principe que la caisse QR)
@@ -280,12 +297,14 @@ function uid() { return Utilities.getUuid().replace(/-/g, '').slice(0, 20); }
 // Actions
 // =====================================================================
 function aConnexion(ctx) {
+  premierAdmin(ctx);
   const jeton = ctx.auth.parPin ? creerJeton(ctx.moi.id) : ctx.auth.jeton;
   return { jeton: jeton, moi: ctx.moi, version: VERSION };
 }
 
 /** Tout ce qui a changé depuis la dernière synchro (depuis = 0 : premier chargement du téléphone). */
 function aSync(ctx) {
+  premierAdmin(ctx);
   const depuis = Number(ctx.req.depuis) || 0, moi = ctx.moi, b = ctx.bureau;
   const records = {}, auj = aujourdhui();
   const loin = j => addJours(auj, -j);
@@ -542,6 +561,16 @@ function aPersonneEnregistrer(ctx) {
     niveau: txt(p.niveau, 30), binome: txt(p.binome, 80), actif: p.actif !== false });
   if (!o.nom) throw new Error('Nom manquant.');
   if (ex && ex.id === ctx.moi.id && !estBureau(o)) throw new Error('Vous ne pouvez pas retirer votre propre accès bureau.');
+  // Seul un administrateur coche « Administrateur » ou modifie la fiche d'un administrateur
+  if (estAdmin(ctx.moi)) o.admin = p.admin === true;
+  else {
+    if (ex && ex.admin) throw new Error('Seul un administrateur peut modifier cette fiche.');
+    if (ex && ex.id !== ctx.moi.id && ex.role !== 'technicien') throw new Error('Seul un administrateur peut modifier la fiche d\'une personne du bureau ou d\'un chef d\'équipe.');
+    if (o.role !== 'technicien' && !(ex && ex.id === ctx.moi.id)) throw new Error('Seul un administrateur peut donner l\'accès bureau ou chef d\'équipe.');
+    o.admin = false;
+  }
+  if (ex && ex.id === ctx.moi.id && ex.admin && !o.admin) throw new Error('Vous ne pouvez pas retirer vos propres droits d\'administrateur : demandez à un autre administrateur.');
+  if (ex && ex.id === ctx.moi.id && o.actif === false) throw new Error('Vous ne pouvez pas vous désactiver vous-même.');
   if (!ex) o.createdAt = Date.now();
   put(ctx, 'personnes', o);
   log(ctx, ex ? 'Personne modifiée' : 'Personne ajoutée', '', o.nom + ' (' + o.role + ')');
@@ -550,6 +579,7 @@ function aPersonneEnregistrer(ctx) {
 function aPersonnePin(ctx) {
   const p = un(ctx, 'personnes', idOk(ctx.req.id));
   if (!p) throw new Error('Personne introuvable.');
+  if (p.id !== ctx.moi.id && !estAdmin(ctx.moi) && (p.admin || p.role !== 'technicien')) throw new Error('Seul un administrateur peut changer le code d\'une personne du bureau ou d\'un chef d\'équipe.');
   definirPin(p.id, String(ctx.req.pin || '').trim());
   p.pinDefini = true; put(ctx, 'personnes', p);
   log(ctx, 'Code PIN défini', '', p.nom);
@@ -653,7 +683,7 @@ function menuBureau() {
   const ctx = { cache: {}, out: {}, journal: [], moi: null };
   const id = 'p' + uid();
   try { definirPin(id, r2.getResponseText().trim()); } catch (e) { ui.alert(e.message); return; }
-  put(ctx, 'personnes', { id: id, nom: txt(r1.getResponseText(), 80), role: 'bureau', actif: true, pinDefini: true, createdAt: Date.now() });
+  put(ctx, 'personnes', { id: id, nom: txt(r1.getResponseText(), 80), role: 'bureau', actif: true, pinDefini: true, admin: aucunAdmin(ctx), createdAt: Date.now() });
   ctx.journal.push(['Personne du bureau ajoutée', '', r1.getResponseText().trim()]); ecrireJournal(ctx);
   ui.alert('Ajouté ✔\n\nCette personne peut se connecter à l\'appli avec son code. Les techniciens s\'ajoutent ensuite depuis l\'appli (Équipe).');
 }

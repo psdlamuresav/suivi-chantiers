@@ -174,26 +174,27 @@ const OUTILS = (() => {
   }
 
   /* ---------- export Sage Batigest (feuille DPGF, 11 colonnes) ---------- */
-  function sageBon(b) {
+  // taux : 'sav' (main d'œuvre SAV, 70 € HT) ou 'plomb' (plomberie, 60 € HT).
+  // Main d'œuvre et km : prix de vente HT imposé ; le déboursé est recalculé à l'envers avec les frais généraux
+  // et le bénéfice, pour que Sage retombe exactement sur ce prix. Pièces : prix d'achat × frais généraux × bénéfice.
+  function sageBon(b, taux) {
     if (!window.XLSX) { toast("Le module Excel n'a pas pu se charger.", true); return; }
-    const r = R(), f4 = n => (Math.round(n * 10000) / 10000).toFixed(4), pv = (d, ben) => d * (1 + r.tauxFG / 100) * (1 + ben / 100);
+    const r = R(), fg = num(r.tauxFG), ben = num(r.benef), coef = (1 + fg / 100) * (1 + ben / 100);
+    const f4 = n => (Math.round(n * 10000) / 10000).toFixed(4), FG = String(fg), BEN = String(ben);
+    const ligne = (type, lab, unite, qte, pvu) => ['', 1, type, lab, unite, f4(qte), pvu ? f4(pvu / coef) : '', FG, BEN, pvu ? (type === 'O' ? pvu.toFixed(2) : f4(pvu)) : '', '0'];
+    const moPv = num(taux === 'plomb' ? r.mo_plomb : r.mo_sav), moNom = taux === 'plomb' ? "Main d'oeuvre plomberie" : "Main d'oeuvre SAV";
     const lieu = [b.chantierId ? chName(b.chantierId) : b.client, b.adresse].filter(Boolean).join(' - '), vide = ['', '', '', '', '', '', '', '', '', '', ''];
     const rows = [[1, 0, 'T', `${b.type === 'pv' ? 'Réception' : 'Intervention'} ${b.numero} - ${lieu} - ${fdate(b.date)}/${b.date.slice(0, 4)}`, 'ens', '1.0000', '', '', '', '', '']];
-    if (num(b.heures) > 0) {
-      rows.push(['', 1, 'O', b.travaux || "Main d'oeuvre", 'h', f4(num(b.heures)), f4(r.mo_deb), String(r.tauxFG), f4(r.mo_ben), pv(r.mo_deb, r.mo_ben).toFixed(2), '0']);
-      rows.push(['', 1, 'F', "Main d'oeuvre technicien qualifié", 'h', '1.0000', f4(r.mo_deb), String(r.tauxFG), f4(r.mo_ben), f4(pv(r.mo_deb, r.mo_ben)), '0']);
-    }
+    if (num(b.heures) > 0) rows.push(ligne('O', b.travaux || moNom, 'h', num(b.heures), moPv), ligne('F', moNom, 'h', 1, moPv));
     const pieces = (b.pieces || []).filter(p => p.designation || p.photo || p.ref);
     if (pieces.length) {
       rows.push(vide, [1, 0, 'T', 'Fournitures', 'ens', '1.0000', '', '', '', '', '']);
       pieces.forEach(p => { const pa = num(p.pa), lab = (p.designation || 'Pièce à préciser (voir photo)') + (p.ref ? ' - réf. ' + p.ref : '');
-        rows.push(['', 1, 'O', lab, p.unite || 'u', f4(num(p.qte) || 1), pa ? f4(pa) : '', String(r.tauxFG), f4(r.piece_ben), pa ? pv(pa, r.piece_ben).toFixed(2) : '', '0']);
-        rows.push(['', 1, 'F', lab, p.unite || 'u', '1.0000', pa ? f4(pa) : '', String(r.tauxFG), f4(r.piece_ben), pa ? f4(pv(pa, r.piece_ben)) : '', '0']); });
+        rows.push(ligne('O', lab, p.unite || 'u', num(p.qte) || 1, pa ? pa * coef : 0), ligne('F', lab, p.unite || 'u', 1, pa ? pa * coef : 0)); });
     }
     if (num(b.km) > 0) {
       rows.push(vide, [1, 0, 'T', 'Déplacement', 'ens', '1.0000', '', '', '', '', '']);
-      rows.push(['', 1, 'O', `Déplacement La Mure - ${b.adresse || lieu}`, 'km', f4(num(b.km)), f4(r.km_deb), String(r.tauxFG), String(r.km_ben), pv(r.km_deb, r.km_ben).toFixed(2), '0']);
-      rows.push(['', 1, 'F', 'Déplacement au km', 'km', '1.0000', f4(r.km_deb), String(r.tauxFG), String(r.km_ben), f4(pv(r.km_deb, r.km_ben)), '0']);
+      rows.push(ligne('O', `Déplacement La Mure - ${b.adresse || lieu}`, 'km', num(b.km), num(r.km_pv)), ligne('F', 'Déplacement au km', 'km', 1, num(r.km_pv)));
     }
     const wb = XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(rows), 'DPGF');
     enregistrer(`IMPORT-SAGE_${b.numero}_${slug(b.client || chName(b.chantierId))}.xls`, new Blob([XLSX.write(wb, { bookType: 'biff8', type: 'array' })], { type: 'application/vnd.ms-excel' }));

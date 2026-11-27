@@ -84,7 +84,7 @@ const IDB = (() => {
 
 /* ================= état ================= */
 const COLLS = ['personnes', 'chantiers', 'signalements', 'heures', 'bons', 'materiel', 'corrections'];
-const DEF_PARAMS = { base: 35, seuil25: 39, panierH: 6, butoir: 3, siege: '68 rue des Alpes, 38350 La Mure', tauxFG: 25, mo_deb: 36.9231, mo_ben: 51.6667, km_deb: 0.83, km_ben: 30, piece_ben: 30 };
+const DEF_PARAMS = { base: 35, seuil25: 39, panierH: 6, butoir: 3, siege: '68 rue des Alpes, 38350 La Mure', mo_sav: 70, mo_plomb: 60, km_pv: 1.35, tauxFG: 25, benef: 30 };
 const S = {
   moi: null, jeton: '', mode: 'terrain', view: '', sel: null, week: mondayOf(new Date()), month: iso(new Date()).slice(0, 7),
   serveur: Object.fromEntries(COLLS.map(c => [c, {}])), data: null, params: null, depuis: 0, file: [], echecs: [],
@@ -97,6 +97,7 @@ const byId = (c, id) => id ? S.data[c][id] : null;
 const estBureau = () => S.moi && (S.moi.role === 'bureau' || S.moi.role === 'chef');
 const estTech = () => S.moi && (S.moi.role === 'technicien' || S.moi.role === 'chef');
 const terrain = () => S.mode === 'terrain';
+const estAdmin = () => !!(S.moi && S.moi.admin === true);
 const SPECIAUX = { _depot: 'Dépôt / atelier', _bureau: 'Bureau / magasin' };
 const chName = id => !id ? '—' : SPECIAUX[id] || (byId('chantiers', id) || {}).nom || 'Chantier supprimé';
 const techName = id => !id ? '—' : (byId('personnes', id) || {}).nom || '—';
@@ -299,7 +300,10 @@ function aPreciser(p) { return !p.designation || !num(p.qte); }
 
 /* ================= rendu ================= */
 let locked = false, pending = false;
-function rendreApres() { if (!S.ready) return; if (locked) { majBadges(); return; } const a = document.activeElement; if (a && $('view').contains(a) && /^(INPUT|SELECT|TEXTAREA)$/.test(a.tagName) && a.type !== 'checkbox') { pending = true; return; } render(); }
+// Un formulaire commencé (case tapée, menu choisi) n'est jamais redessiné par une mise à jour en arrière-plan :
+// il le sera quand on l'enregistre, l'annule ou change d'écran.
+['input', 'change'].forEach(t => document.addEventListener(t, e => { const f = e.target.closest && e.target.closest('#view form'); if (f) f.dataset.modifie = '1'; }, true));
+function rendreApres() { if (!S.ready) return; if (locked || $('view').querySelector('form[data-modifie]')) { majBadges(); return; } const a = document.activeElement; if (a && $('view').contains(a) && /^(INPUT|SELECT|TEXTAREA)$/.test(a.tagName) && a.type !== 'checkbox') { pending = true; return; } render(); }
 document.addEventListener('focusout', () => { if (pending) setTimeout(() => { if (pending) { pending = false; rendreApres(); } }, 0); });
 
 function navItems() {
@@ -383,8 +387,9 @@ function ecranConnexion(message) {
 function sessionExpiree() { S.jeton = ''; localStorage.removeItem('jeton'); ecranConnexion('Votre connexion a expiré ou votre code a changé : retapez votre code. Vos saisies en attente sont gardées.'); }
 function defautMode() {
   const m = localStorage.getItem('mode');
-  if (S.moi.role === 'bureau') return 'bureau';
-  if (S.moi.role === 'technicien') return 'terrain';
+  if (S.moi.role === 'bureau' && !estAdmin()) return 'bureau';
+  if (S.moi.role === 'technicien' && !estAdmin()) return 'terrain';
+  if (S.moi.role === 'bureau') return m === 'terrain' ? 'terrain' : 'bureau';
   return m === 'bureau' ? 'bureau' : 'terrain';
 }
 async function deconnecter() {
