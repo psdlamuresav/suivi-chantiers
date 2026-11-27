@@ -252,8 +252,15 @@ function majPastille(etat) {
    La page ne fait que lire le dernier contrôle du serveur. Elle passe elle-même au GRIS si ce contrôle
    a plus d'1 h, si le contrôle automatique est arrêté ou si le serveur ne répond pas : jamais un vieux vert. */
 const PERIME_SANTE = 3600000;
-function etatSante() {
+/** Le dernier contrôle, sans un test d'alerte déjà terminé (il s'arrête à l'heure prévue, même entre deux synchros). */
+function santeActuelle() {
   const s = S.sante;
+  if (!s || !s.controles || !s.controles.some(c => c.id === 'test' && !(c.jusqua > Date.now()))) return s;
+  const controles = s.controles.filter(c => c.id !== 'test'), niv = controles.filter(c => c.niveau != null).map(c => c.niveau);
+  return Object.assign({}, s, { controles, niveau: niv.length ? Math.max(...niv) : null });
+}
+function etatSante() {
+  const s = santeActuelle();
   if (S.net === 'off') return { c: 'gris', raison: 'Le serveur ne répond pas (ou cet appareil n\'a pas de réseau). Si le réseau marche et que ça dure, Google a peut-être une panne : les saisies restent en attente sur les téléphones, rien n\'est perdu.' };
   if (!s || !s.at) return { c: 'gris', raison: 'Le contrôle n\'a encore jamais tourné. Dans le Google Sheet : menu Suivi chantiers > Activer le voyant « État de santé ».' };
   if (Date.now() - s.at > PERIME_SANTE) return { c: 'gris', raison: 'Le dernier contrôle date de plus d\'une heure : le contrôle automatique ne tourne plus. Dans le Google Sheet : menu Suivi chantiers > Activer le voyant « État de santé » (à refaire).' };
@@ -265,6 +272,8 @@ function majSante() {
   el.hidden = !S.moi || !S.ready || terrain();
   if (el.hidden) return;
   const e = etatSante(), obs = S.sante && S.sante.observation > Date.now();
+  if (S.view === 'sante' && S.sante && S.sante.controles && S.sante.controles.some(c => c.id === 'test') && el.dataset.c !== e.c) setTimeout(rendreApres); // la page suit la fin du test
+  el.dataset.c = e.c;
   el.className = 'sante ' + e.c + (obs ? ' obs' : '');
   // période d'observation : la pastille reste discrète (l'orange ne change pas le texte)
   el.querySelector('span:last-child').textContent = e.c === 'rouge' ? 'Urgent' : e.c === 'orange' && !obs ? 'À surveiller' : e.c === 'gris' ? 'Santé ?' : 'Santé';

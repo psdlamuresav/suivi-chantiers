@@ -15,7 +15,7 @@
  */
 
 // Numéro de version : augmenté à CHAQUE modification de ce fichier.
-const VERSION = '1.3';
+const VERSION = '1.4';
 
 const COLL = {
   personnes: { onglet: 'Personnes', cols: ['id', 'nom', 'role', 'niveau', 'binome', 'actif'],
@@ -842,7 +842,7 @@ function controleSante(opt) {
     c.explication = c.niveau == null ? 'Impossible de vérifier ce point pour le moment.' : l[0]; c.conseil = c.niveau == null ? '' : l[1];
   });
   const test = lireJSON(props, 'SANTE_TEST');
-  if (test && test.jusqua > t) liste.push({ id: 'test', nom: 'Test de l\'alerte', niveau: 1,
+  if (test && test.jusqua > t) liste.push({ id: 'test', nom: 'Test de l\'alerte', niveau: 1, jusqua: test.jusqua,
     mesure: 'Lancé par ' + test.par + ' à ' + Utilities.formatDate(new Date(test.at), TZ, 'HH:mm'),
     explication: 'Faux orange, pour vérifier que le voyant et le mail fonctionnent. Il s\'arrête tout seul vers ' + Utilities.formatDate(new Date(test.jusqua), TZ, 'HH:mm') + '.',
     conseil: 'Rien à faire : vérifier juste que la pastille est passée à l\'orange et que le mail est arrivé.' });
@@ -850,7 +850,7 @@ function controleSante(opt) {
   let declencheur = null; try { declencheur = ScriptApp.getProjectTriggers().some(x => x.getHandlerFunction() === 'controleSante'); } catch (e) { declencheur = null; }
   const res = { at: t, version: VERSION, niveau: niv.length ? Math.max.apply(null, niv) : null, declencheur: declencheur,
     observation: t < debut + SANTE.observation * 86400000 ? debut + SANTE.observation * 86400000 : 0,
-    controles: liste.map(c => ({ id: c.id, nom: c.nom, niveau: c.niveau, brut: c.brut, mesure: c.mesure, explication: c.explication, conseil: c.conseil, aide: c.aide })) };
+    controles: liste.map(c => ({ id: c.id, nom: c.nom, niveau: c.niveau, brut: c.brut, mesure: c.mesure, explication: c.explication, conseil: c.conseil, aide: c.aide, jusqua: c.jusqua })) };
   res.histo = historiqueSante(props, t, liste);
   // mails : un seul par problème (au passage au rouge), un point chaque lundi, et le test
   const mails = lireJSON(props, 'SANTE_MAILS') || {}, nouveaux = [];
@@ -886,9 +886,19 @@ function envoyerMailSante(sujet, liste, res) {
     .concat(['', 'Un seul mail par problème ; un point chaque lundi pour prouver que le contrôle tourne.', 'Le voyant surveille la santé de l\'outil, pas l\'exactitude des calculs.', 'Appli : https://psdlamuresav.github.io/suivi-chantiers/']).join('\n');
   try { MailApp.sendEmail(dest, sujet, corps); return true; } catch (e) { return false; }
 }
-function lireSante() { return lireJSON(PropertiesService.getScriptProperties(), 'SANTE'); }
+/** Dernier contrôle mis de côté, sans un test d'alerte déjà terminé (il s'arrête à l'heure, sans attendre le contrôle suivant). */
+function lireSante() {
+  const s = lireJSON(PropertiesService.getScriptProperties(), 'SANTE');
+  if (!s || !s.controles || !s.controles.some(c => c.id === 'test' && !(c.jusqua > Date.now()))) return s;
+  s.controles = s.controles.filter(c => c.id !== 'test');
+  const niv = s.controles.filter(c => c.niveau != null).map(c => c.niveau);
+  s.niveau = niv.length ? Math.max.apply(null, niv) : null;
+  return s;
+}
 function aSanteTest(ctx) {
-  PropertiesService.getScriptProperties().setProperty('SANTE_TEST', JSON.stringify({ jusqua: Date.now() + SANTE.testMin * 60000, par: ctx.moi.nom, at: Date.now() }));
+  const props = PropertiesService.getScriptProperties();
+  if (ctx.req.arret) { props.deleteProperty('SANTE_TEST'); controleSante(); return { sante: lireSante(), arret: true }; }
+  props.setProperty('SANTE_TEST', JSON.stringify({ jusqua: Date.now() + SANTE.testMin * 60000, par: ctx.moi.nom, at: Date.now() }));
   const r = controleSante({ test: true });
   return { sante: lireSante(), mail: !!r.mailTest };
 }
