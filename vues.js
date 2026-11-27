@@ -2,7 +2,7 @@
 /* global S, R, L, byId, $, esc, ico, iso, mondayOf, addDays, fdate, fdateL, fdt, num, fhm, fq, ago, uid, monthLabel, prevMonth,
    initiales, prenom, J7, J3, chName, techName, estBureau, estTech, terrain, envoyer, api, toast, render, weekDocs, calcWeek,
    monthWeeks, deadlineOf, openCorr, weekSent, weekState, dueWeeks, openSigs, aPreciser, imgPhoto, ajouterPhoto, remplacerPhoto,
-   hydraterPhotos, synchroniser, deconnecter, appliquerTheme, persister, OUTILS, SPECIAUX, IDB */
+   hydraterPhotos, synchroniser, deconnecter, appliquerTheme, persister, OUTILS, SPECIAUX, IDB, estAdmin, etatSante, majSante */
 'use strict';
 
 const URG = { bloquant: ['Bloquant', 'bad'], semaine: ['Cette semaine', 'warn'], normal: ['Pas urgent', 'brand'] };
@@ -520,6 +520,33 @@ function formPersonne(p) {
     ${p.id ? `<div class="row"><input id="p-pin" type="password" inputmode="numeric" autocomplete="new-password" maxlength="6" placeholder="Nouveau code PIN (6 chiffres)" style="width:240px"><button type="button" class="sm" data-act="persPin" data-id="${esc(p.id)}">Définir le code PIN</button></div>
       <p class="tiny muted">Choisissez le code avec la personne, ou laissez-la le taper. Demande du réseau. Le changer déconnecte ses téléphones.</p>` : ''}</form>`;
 }
+/* ---------- voyant « État de santé » : le détail ---------- */
+function depuisCourt(ms) { const m = Math.round((Date.now() - ms) / 60000); return m < 1 ? 'à l\'instant' : m < 60 ? `il y a ${m} min` : m < 1440 ? `il y a ${Math.floor(m / 60)} h` : `il y a ${Math.floor(m / 1440)} j`; }
+function vSante() {
+  const s = S.sante || {}, e = etatSante(), gris = e.c === 'gris', obs = s.observation > Date.now();
+  const LIB = { vert: 'Tout va bien', orange: 'À surveiller', rouge: 'À traiter vite', gris: 'Impossible de vérifier' };
+  const COUL = n => n == null ? 'gris' : ['vert', 'orange', 'rouge'][n];
+  const ctrl = (s.controles || []).map(c => {
+    const k = gris ? 'gris' : COUL(c.niveau); // contrôle trop vieux : on n'affiche pas ses couleurs (jamais un vieux vert)
+    return `<div class="card sante-ctrl ${k}"><div class="row"><span class="pt ${k}"></span><div class="grow"><b>${esc(c.nom)}</b><div class="small muted">${esc(c.mesure || '')}</div></div>${gris ? '' : chip(LIB[k], { vert: 'ok', orange: 'warn', rouge: 'bad', gris: '' }[k])}</div>
+      <p class="small">${esc(c.explication || '')}</p>
+      ${c.conseil && !gris ? `<p class="small"><b>${c.niveau === 2 ? 'Plan de secours' : 'À prévoir'} :</b> ${esc(c.conseil)}</p>` : ''}
+      ${c.aide ? `<p class="tiny muted">${esc(c.aide)}</p>` : ''}</div>`;
+  }).join('');
+  const h = s.histo || [];
+  return `<div class="row between"><h1>État de santé</h1></div>
+  <div class="card sante-tete ${e.c}"><div class="row"><span class="pt big ${e.c}"></span><div class="grow"><b style="font-size:18px">${LIB[e.c]}</b>
+    <div class="small muted">${s.at ? `Dernier contrôle ${depuisCourt(s.at)} (${esc(fdt(s.at))})` : 'Aucun contrôle pour l\'instant'}</div></div></div>
+    ${e.raison ? `<p class="small">${esc(e.raison)}</p>` : ''}
+    ${obs ? `<p class="small tint" style="padding:8px 10px;border-radius:10px">Période d'observation jusqu'au ${esc(fdate(iso(new Date(s.observation))))} : le voyant mesure et enregistre, et reste discret. Ensuite, on règle les seuils sur les vrais chiffres.</p>` : ''}</div>
+  ${ctrl}
+  ${h.length ? `<div class="sect"><h2>Relevés des derniers jours</h2><span class="small faint">pour régler les seuils</span></div><div class="tablewrap"><table><thead><tr><th>Jour</th><th>Rapidité</th><th>Lignes</th><th>Erreurs</th><th>Drive</th></tr></thead>
+    <tbody>${h.map(x => `<tr><td>${esc(fdate(x.j))}</td><td>${esc((x.r || '').replace('Médiane sur 24 h : ', '').split(' (')[0])}</td><td>${esc(x.l || '')}</td><td>${esc(x.e || '')}</td><td>${esc(x.d || '')}</td></tr>`).join('')}</tbody></table></div>` : ''}
+  ${estAdmin() ? `<div class="card"><h2>Administration</h2><div class="row wrap"><button class="sm" data-act="santeTest">Tester l'alerte</button><button class="sm" data-act="santeControle">Relancer le contrôle maintenant</button></div>
+    <p class="tiny muted">« Tester l'alerte » met la pastille à l'orange pendant 15 minutes et envoie un mail de test au propriétaire du classeur : de quoi vérifier que tout marche.</p></div>` : ''}
+  <p class="tiny muted">Ce voyant surveille la santé de l'outil (rapidité, place, sauvegardes, erreurs), pas l'exactitude des calculs : les heures et les montants se vérifient comme d'habitude. Un mail part au propriétaire du classeur quand un point passe au rouge (une seule fois par problème), et un point chaque lundi.</p>`;
+}
+
 function vJournal() {
   if (!S.journal) { chargerJournal(); return `<h1>Journal</h1><p class="muted">Chargement…</p>`; }
   return `<div class="row between"><h1>Journal</h1><button class="sm" data-act="journalMaj">${ico('refresh')} Actualiser</button></div><p class="muted small">Chaque action est horodatée : qui a signalé, qui a commandé, qui a validé les heures. Les 300 dernières.</p>
@@ -550,6 +577,16 @@ document.addEventListener('click', async e => {
     case 'go': S.sigType = b.dataset.type; S.draft = null; location.hash = '#' + b.dataset.v; return;
     case 'ouvrirChantier': e.preventDefault(); e.stopPropagation(); S.sel = id; if (location.hash === '#chantier') render(); else location.hash = '#chantier'; return;
     case 'demo': try { toast('Chargement des exemples…'); const r = await api('demo_charger'); if (!r.ok) return toast(r.erreur, true); await synchroniser(true); toast('Exemples chargés'); } catch (x) { toast('Demande du réseau.', true); } return;
+    case 'santeTest': case 'santeControle': {
+      b.disabled = true;
+      try {
+        const r = await api(a === 'santeTest' ? 'sante_test' : 'sante_controle');
+        if (!r.ok) { b.disabled = false; return toast(r.erreur, true); }
+        S.sante = r.sante || S.sante; S.net = 'ok';
+        toast(a === 'santeControle' ? 'Contrôle relancé' : r.mail ? 'Test lancé : pastille orange 15 min, mail envoyé au propriétaire du classeur' : 'Test lancé, mais le mail n\'est pas parti (autorisation à donner dans le Google Sheet ?)', a === 'santeTest' && !r.mail);
+      } catch (x) { toast('Demande du réseau.', true); }
+      majSante(); return render();
+    }
     case 'demoOff': try { const r = await api('demo_effacer'); if (!r.ok) return toast(r.erreur, true); await synchroniser(true); toast('Exemples effacés'); } catch (x) { toast('Demande du réseau.', true); } return;
     case 'sigReset': jeterDraft('sig'); S.draft = null; return render();
     case 'phDel': {
@@ -689,7 +726,7 @@ document.addEventListener('submit', e => {
 /* ---------- tableau des écrans ---------- */
 const VUES = {
   accueil: vAccueil, signaler: vSignaler, 'mes-heures': vMesHeures, bons: vBons, bon: vBon, 'bon-edit': vBonEdit, chantier: vChantier, reglages: vReglages,
-  signalements: vSignalements, recap: vRecap, heures: vHeures, chantiers: vChantiers, equipe: vEquipe, journal: vJournal, plus: vPlus,
+  signalements: vSignalements, recap: vRecap, heures: vHeures, chantiers: vChantiers, equipe: vEquipe, journal: vJournal, plus: vPlus, sante: vSante,
   _apres() { if (S.view === 'bon-edit') OUTILS.setupPad(S.draft, () => garderDraft()); else OUTILS.pad = null; monterCarte(); },
   _quitter(de, vers) {
     if (de === 'signaler') { readSig(); garderDraft(); }

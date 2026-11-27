@@ -212,3 +212,18 @@ td input,td select{min-height:36px;padding:6px 8px;font-size:14.5px}
 .leaflet-popup-content a.btn{color:var(--ink)}
 :root[data-theme="dark"] .carte .leaflet-tile-pane{filter:invert(1) hue-rotate(180deg) brightness(.9) contrast(.9)}
 @media (prefers-color-scheme:dark){:root[data-theme="auto"] .carte .leaflet-tile-pane{filter:invert(1) hue-rotate(180deg) brightness(.9) contrast(.9)}}
+/* ---------- voyant « État de santé » (bureau) ---------- */
+.sante{display:inline-flex;align-items:center;gap:6px;font-size:13px;color:var(--muted);background:var(--surface);border:1px solid var(--line);border-radius:999px;padding:4px 10px;cursor:pointer;white-space:nowrap;min-height:0;font-weight:500}
+.sante[hidden]{display:none}
+.sante .dot,.pt{width:8px;height:8px;border-radius:50%;background:var(--faint);flex:none;display:inline-block}
+.sante.vert .dot,.pt.vert{background:var(--ok)}
+.sante.orange .dot,.pt.orange{background:var(--warn)}
+.sante.rouge .dot,.pt.rouge{background:var(--bad)}
+.sante.gris .dot,.pt.gris{background:transparent;border:2px solid var(--faint);width:9px;height:9px}
+.sante.rouge{color:var(--bad);border-color:var(--bad);background:var(--bad-soft);font-weight:600}
+.sante.orange:not(.obs){color:var(--warn);border-color:var(--warn)}
+.pt{width:12px;height:12px}.pt.big{width:18px;height:18px}
+.sante-tete.rouge{border-color:var(--bad)}.sante-tete.orange{border-color:var(--warn)}
+.sante-ctrl.rouge{border-left:4px solid var(--bad)}.sante-ctrl.orange{border-left:4px solid var(--warn)}
+.sante-ctrl.gris .pt{opacity:.7}
+@media (max-width:420px){.sante span:last-child{display:none}.sante{padding:6px 8px}}

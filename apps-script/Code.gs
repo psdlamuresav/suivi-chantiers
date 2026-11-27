@@ -15,7 +15,7 @@
  */
 
 // Numéro de version : augmenté à CHAQUE modification de ce fichier.
-const VERSION = '1.2';
+const VERSION = '1.3';
 
 const COLL = {
   personnes: { onglet: 'Personnes', cols: ['id', 'nom', 'role', 'niveau', 'binome', 'actif'],
@@ -85,15 +85,20 @@ const ACTIONS = {
   params_enregistrer: { a: 1, e: 1, fn: aParamsEnregistrer },
   demo_charger: { a: 1, e: 1, fn: aDemoCharger },
   demo_effacer: { a: 1, e: 1, fn: aDemoEffacer },
+  sante_test: { a: 1, fn: aSanteTest },
+  sante_controle: { a: 1, fn: aSanteControle },
 };
 
 // =====================================================================
 // Point d'entrée web
 // =====================================================================
 function doPost(e) {
-  let req;
+  const t0 = Date.now();
+  let req, res, erreur = null;
   try { req = JSON.parse(e.postData.contents); } catch (err) { return json({ ok: false, erreur: 'Requête illisible.' }); }
-  try { return json(traiter(req)); } catch (err) { return json({ ok: false, erreur: err && err.message ? err.message : String(err) }); }
+  try { res = traiter(req); } catch (err) { erreur = err; res = { ok: false, erreur: err && err.message ? err.message : String(err) }; }
+  try { noterMesure(Date.now() - t0, erreur, req.action); } catch (err) { /* la mesure ne doit jamais gêner l'appli */ }
+  return json(res);
 }
 function doGet() { return json({ ok: true, message: 'Suivi chantiers PSD : serveur actif', version: VERSION }); }
 function json(obj) { return ContentService.createTextOutput(JSON.stringify(obj)).setMimeType(ContentService.MimeType.JSON); }
@@ -335,7 +340,9 @@ function aSync(ctx) {
     if (coll === 'signalements' && !depuis) l = l.filter(o => o.statut !== 'clos' || (o.maj || 0) > Date.now() - 120 * 86400000);
     records[coll] = l;
   });
-  return { records: records, maintenant: Date.now(), params: ctx.params, moi: moi, version: VERSION };
+  const r = { records: records, maintenant: Date.now(), params: ctx.params, moi: moi, version: VERSION };
+  if (b) r.sante = lireSante(); // voyant « État de santé » : on lit seulement le dernier contrôle mis de côté
+  return r;
 }
 
 // ---------- photos et signatures (dossier Drive, jamais publics) ----------
@@ -666,6 +673,236 @@ function aDemoEffacer(ctx) {
 function lundi(s) { const d = new Date(s + 'T12:00:00Z'); const k = (d.getUTCDay() + 6) % 7; d.setUTCDate(d.getUTCDate() - k); return d.toISOString().slice(0, 10); }
 
 // =====================================================================
+// Voyant « État de santé » (bureau)
+// - pendant chaque demande : compteurs légers par heure (cache), jamais une ligne par demande ;
+// - toutes les 30 min (déclencheur, menu du Sheet) : controleSante() calcule et met le résultat de côté ;
+// - la page du bureau lit seulement ce résultat (dans la synchro) ; elle passe au gris s'il a plus d'1 h.
+// Il surveille la SANTÉ de l'outil, pas l'exactitude des calculs.
+// =====================================================================
+const SANTE = {
+  // seuils de départ, à régler après la période d'observation (orange si ≥ orange ; rouge si > rouge)
+  rapidite: { orange: 3, rouge: 10 },        // secondes (médiane)
+  taille: { orange: 20000, rouge: 40000 },   // lignes au total dans le classeur
+  erreurs: { orange: 3, rouge: 10 },         // erreurs serveur inattendues sur 24 h
+  sauvegarde: { orange: 8, rouge: 15 },      // jours depuis la dernière copie Excel
+  drive: { orange: 70, rouge: 90 },          // % de l'espace Google utilisé
+  occupeRouge: 5,              // « Serveur occupé » 5 fois en 24 h → rouge
+  boucleRouge: 5,              // la même erreur 5 fois en 3 h → rouge
+  minMesures: 30, minHeures: 6, // pour juger « sur une journée entière »
+  retour: 0.85,                // pour redescendre : repasser nettement sous le seuil (−15 %)
+  froid: 10 * 60000,           // 1re action après 10 min de calme = démarrage à froid, pas comptée
+  observation: 21,             // jours d'observation : le voyant reste discret
+  testMin: 15,                 // durée du faux orange de « Tester l'alerte »
+};
+const SANS_DUREE = ['photo_envoyer', 'photo', 'distance']; // naturellement plus longues : hors rapidité
+const TEXTES_SANTE = {
+  rapidite: { nom: 'Rapidité des actions', aide: 'Temps que met le serveur pour répondre (médiane sur 24 h, sans compter la première action après une pause).',
+    0: ['Les actions répondent normalement.', ''],
+    1: ['Depuis au moins une journée, les actions prennent plus de 3 secondes.', 'Rien d\'urgent. C\'est souvent le classeur qui grossit : prévoir l\'archivage des chantiers terminés, et prévenir Emilien pour regarder.'],
+    2: ['Les actions prennent plus de 10 secondes, ou le serveur répond souvent « Serveur occupé ».', 'Rien n\'est perdu : les téléphones gardent les saisies en attente et les renvoient tout seuls. Éviter les gros envois de photos pendant quelques heures et archiver les vieux chantiers. Si ça dure plus d\'une journée : passer au plan B (Firebase).'] },
+  taille: { nom: 'Taille des données', aide: 'Nombre total de lignes dans le classeur Google : plus il y en a, plus chaque action est longue.',
+    0: ['Le classeur a une taille confortable.', ''],
+    1: ['Le classeur dépasse 20 000 lignes : l\'appli va ralentir petit à petit.', 'Pas urgent : prévoir un archivage des chantiers terminés dans les prochaines semaines.'],
+    2: ['Le classeur dépasse 40 000 lignes : l\'appli risque de devenir lente ou de refuser des actions.', 'Archiver vite : faire une copie Excel (menu Suivi chantiers > Sauvegarder maintenant), puis sortir les chantiers terminés et le vieux journal du classeur.'] },
+  erreurs: { nom: 'Erreurs du serveur', aide: 'Erreurs inattendues sur 24 h (pas les codes PIN faux ni les champs mal remplis).',
+    0: ['Pas d\'erreur inquiétante.', ''],
+    1: ['Le serveur a eu plusieurs erreurs inattendues en 24 h.', 'Souvent passager (Google a parfois des ratés). Si ça dure, transmettre à Emilien le message d\'erreur affiché ci-dessus.'],
+    2: ['Beaucoup d\'erreurs, ou la même erreur en boucle : quelque chose est cassé.', 'Rien n\'est perdu : les saisies restent en attente sur les téléphones. Transmettre tout de suite le message d\'erreur à Emilien. Si ça dure plus d\'une journée, reprendre la feuille d\'heures papier en attendant.'] },
+  sauvegarde: { nom: 'Sauvegarde du lundi', aide: 'Date de la dernière copie Excel dans le dossier Drive « Suivi chantiers PSD – sauvegardes ».',
+    0: ['La sauvegarde est à jour.', ''],
+    1: ['La copie Excel du lundi n\'est pas passée cette semaine.', 'Dans le Google Sheet : menu Suivi chantiers > Sauvegarder maintenant. Si la sauvegarde automatique n\'est pas activée, l\'activer depuis le même menu.'],
+    2: ['Pas de copie Excel depuis plus de 15 jours (ou jamais).', 'Tout de suite : dans le Google Sheet, menu Suivi chantiers > Sauvegarder maintenant, puis « Activer la sauvegarde automatique ». Vérifier ensuite que la copie arrive bien sur le PC du bureau.'] },
+  drive: { nom: 'Espace Drive', aide: 'Place utilisée sur le compte Google gratuit (15 Go partagés entre Gmail, Drive et les photos de l\'appli).',
+    0: ['Il reste de la place.', ''],
+    1: ['L\'espace Google se remplit.', 'Prévoir du ménage : vider la corbeille du Drive, supprimer les gros mails inutiles, ranger les vieilles photos sur le PC du bureau.'],
+    2: ['Plus de 90 % de l\'espace est utilisé : une fois plein, les photos ne pourront plus être enregistrées.', 'Tout de suite : vider la corbeille du Drive et les gros mails, déplacer les vieilles photos sur le PC du bureau. Sinon, prendre un abonnement Google payant le temps de faire le ménage.'] },
+};
+
+function cleHeure(t) { return 'sante_' + Utilities.formatDate(new Date(t), TZ, 'yyyyMMddHH'); }
+function lireJSON(props, k) { try { return JSON.parse(props.getProperty(k) || 'null'); } catch (e) { return null; } }
+function fmtN(n) { return String(Math.round(n)).replace(/\B(?=(\d{3})+(?!\d))/g, ' '); }
+function fmtS(x) { return x == null ? '—' : (Math.round(x * 10) / 10).toFixed(1).replace('.', ',') + ' s'; }
+/** Médiane pondérée de couples [valeur, poids] */
+function medianeP(pts) {
+  if (!pts.length) return null;
+  const s = pts.slice().sort((a, b) => a[0] - b[0]), tot = s.reduce((a, p) => a + p[1], 0);
+  let c = 0; for (let i = 0; i < s.length; i++) { c += s[i][1]; if (c >= tot / 2) return s[i][0]; }
+  return s[s.length - 1][0];
+}
+function echantillon(d, n) { const s = d.slice().sort((x, y) => x - y); if (s.length <= n) return s; const o = []; for (let i = 0; i < n; i++) o.push(s[Math.floor((i + 0.5) * s.length / n)]); return o; }
+/** Erreur imprévue (bug, panne Google) ≠ erreur normale (code faux, champ manquant, droits) */
+function erreurServeur(err) {
+  if (err && err.name && err.name !== 'Error') return true; // TypeError, Exception Google…
+  return /Exception|Service|quota|too many|trop de fois|timed? ?out|temporair|interne|internal|inaccessible|manquant : menu/i.test(String(err && err.message || err));
+}
+
+/** Appelé après chaque demande : une lecture et une écriture du cache, rien de plus. */
+function noterMesure(ms, err, action) {
+  const cache = CacheService.getScriptCache(), t = Date.now(), cle = cleHeure(t);
+  const v = cache.getAll(['sante_dern', cle]);
+  let b = null; try { b = JSON.parse(v[cle] || 'null'); } catch (e) { b = null; }
+  b = b || { n: 0, d: [], o: 0, e: 0, m: {} };
+  const froid = !v.sante_dern || t - Number(v.sante_dern) > SANTE.froid;
+  b.n++;
+  if (err) {
+    const msg = String(err && err.message || err).slice(0, 70);
+    if (/Serveur occupé/.test(msg)) b.o++;
+    else if (erreurServeur(err)) { b.e++; if (b.m[msg] || Object.keys(b.m).length < 5) b.m[msg] = (b.m[msg] || 0) + 1; }
+  } else if (!froid && SANS_DUREE.indexOf(action) < 0 && b.d.length < 150) b.d.push(Math.round(ms / 100) / 10);
+  const o = { sante_dern: String(t) }; o[cle] = JSON.stringify(b);
+  cache.putAll(o, 21600);
+}
+
+/** Recopie les compteurs du cache (6 h max) dans les propriétés (durables), sur 26 heures glissantes. */
+function relevesHeures(props, t) {
+  const h = lireJSON(props, 'SANTE_H') || {}, cles = [];
+  for (let i = 0; i < 26; i++) cles.push(cleHeure(t - i * 3600000));
+  const c = CacheService.getScriptCache().getAll(cles);
+  cles.forEach(k => { if (!c[k]) return; try { const b = JSON.parse(c[k]); h[k] = { n: b.n, nd: b.d.length, d: echantillon(b.d, 20), o: b.o, e: b.e, m: b.m }; } catch (e) { /* ignoré */ } });
+  Object.keys(h).forEach(k => { if (cles.indexOf(k) < 0) delete h[k]; });
+  try { props.setProperty('SANTE_H', JSON.stringify(h)); } catch (e) { /* trop gros : on garde l'ancien */ }
+  return { h: h, cles: cles };
+}
+
+function cRapidite(R) {
+  const s = SANTE.rapidite, pts = [], recents = [];
+  let heures = 0, nb = 0, nRec = 0, occ = 0;
+  R.cles.slice(0, 24).forEach((k, i) => {
+    const b = R.h[k]; if (!b) return;
+    occ += b.o || 0;
+    if (!b.d || !b.d.length) return;
+    const nd = b.nd || b.d.length, w = nd / b.d.length;
+    heures++; nb += nd; if (i < 3) nRec += nd;
+    b.d.forEach(x => { pts.push([x, w]); if (i < 3) recents.push([x, w]); });
+  });
+  const med = medianeP(pts), med3 = medianeP(recents), assez = nb >= SANTE.minMesures && heures >= SANTE.minHeures;
+  const niveau = (assez && med > s.rouge) || (nRec >= 10 && med3 > s.rouge) || occ >= SANTE.occupeRouge ? 2 : assez && med >= s.orange ? 1 : 0;
+  return { id: 'rapidite', valeur: med, seuils: s, instable: true, niveau: niveau,
+    mesure: nb ? 'Médiane sur 24 h : ' + fmtS(med) + ' (' + nb + ' action' + (nb > 1 ? 's' : '') + ' mesurée' + (nb > 1 ? 's' : '') + (assez ? '' : ', pas encore assez pour juger') + ')' + (occ ? ' · « Serveur occupé » : ' + occ + ' fois' : '') : 'Pas encore de mesure' };
+}
+function cTaille() {
+  let tot = 0, gros = null;
+  SpreadsheetApp.getActive().getSheets().forEach(sh => { const n = Math.max(0, sh.getLastRow() - 1); tot += n; if (!gros || n > gros[1]) gros = [sh.getName(), n]; });
+  const s = SANTE.taille;
+  return { id: 'taille', valeur: tot, seuils: s, niveau: tot > s.rouge ? 2 : tot >= s.orange ? 1 : 0,
+    mesure: fmtN(tot) + ' lignes au total' + (gros && gros[1] ? ' (onglet le plus gros : ' + gros[0] + ', ' + fmtN(gros[1]) + ')' : '') };
+}
+function cErreurs(R) {
+  const s = SANTE.erreurs, m24 = {}, m3 = {};
+  let tot = 0;
+  R.cles.slice(0, 24).forEach((k, i) => {
+    const b = R.h[k]; if (!b) return;
+    tot += b.e || 0;
+    Object.keys(b.m || {}).forEach(x => { m24[x] = (m24[x] || 0) + b.m[x]; if (i < 3) m3[x] = (m3[x] || 0) + b.m[x]; });
+  });
+  const boucle = Object.keys(m3).some(x => m3[x] >= SANTE.boucleRouge), top = Object.keys(m24).sort((a, b) => m24[b] - m24[a])[0];
+  return { id: 'erreurs', valeur: tot, seuils: s, instable: true, niveau: tot > s.rouge || boucle ? 2 : tot >= s.orange ? 1 : 0,
+    mesure: tot ? tot + ' erreur' + (tot > 1 ? 's' : '') + ' en 24 h' + (top ? ' · la plus fréquente : « ' + top + ' » (' + m24[top] + ' fois)' : '') : 'Aucune erreur en 24 h' };
+}
+function cSauvegarde(props, t) {
+  let der = Number(props.getProperty('SAUVEGARDE_OK')) || 0;
+  if (!der) { // copies faites avant le voyant : on regarde le dossier
+    try { const id = props.getProperty('DOSSIER_SAUVEGARDES'); if (id) { const it = DriveApp.getFolderById(id).getFiles(); while (it.hasNext()) der = Math.max(der, it.next().getDateCreated().getTime()); } } catch (e) { /* dossier introuvable */ }
+    if (der) props.setProperty('SAUVEGARDE_OK', String(der));
+  }
+  let auto = null; try { auto = ScriptApp.getProjectTriggers().some(x => x.getHandlerFunction() === 'sauvegarder'); } catch (e) { auto = null; }
+  const s = SANTE.sauvegarde, j = der ? (t - der) / 86400000 : null, jj = j == null ? 0 : Math.floor(j);
+  return { id: 'sauvegarde', valeur: j == null ? 999 : j, seuils: s, niveau: j == null || j > s.rouge ? 2 : j >= s.orange ? 1 : 0,
+    mesure: (der ? 'Dernière copie le ' + Utilities.formatDate(new Date(der), TZ, 'dd/MM/yyyy') + (jj ? ' (il y a ' + jj + ' jour' + (jj > 1 ? 's' : '') + ')' : ' (aujourd\'hui)') : 'Aucune sauvegarde trouvée')
+      + (auto === false ? ' · sauvegarde automatique pas activée' : '') };
+}
+function cDrive() {
+  let u, l;
+  try { u = DriveApp.getStorageUsed(); l = DriveApp.getStorageLimit(); } catch (e) { return { id: 'drive', niveau: null, mesure: 'Mesure impossible pour le moment' }; }
+  if (!(l > 0)) return { id: 'drive', niveau: 0, valeur: 0, mesure: 'Espace sans limite' };
+  const p = u / l * 100, s = SANTE.drive, go = x => (x / 1073741824).toFixed(1).replace('.', ',');
+  return { id: 'drive', valeur: p, seuils: s, niveau: p > s.rouge ? 2 : p >= s.orange ? 1 : 0, mesure: Math.round(p) + ' % utilisé (' + go(u) + ' Go sur ' + go(l) + ' Go, Gmail compris)' };
+}
+
+/** Le contrôle complet (déclencheur toutes les 30 min, ou bouton de l'admin). */
+function controleSante(opt) {
+  opt = opt && typeof opt === 'object' && opt.test ? opt : {};
+  const props = PropertiesService.getScriptProperties(), t = Date.now();
+  if (!props.getProperty('SANTE_DEBUT')) props.setProperty('SANTE_DEBUT', String(t));
+  const debut = Number(props.getProperty('SANTE_DEBUT')), avant = lireJSON(props, 'SANTE') || {}, prev = {};
+  (avant.controles || []).forEach(c => { prev[c.id] = c; });
+  const R = relevesHeures(props, t);
+  const liste = [cRapidite(R), cTaille(), cErreurs(R), cSauvegarde(props, t), cDrive()];
+  liste.forEach(c => {
+    const p = prev[c.id] || {}, pn = p.niveau || 0;
+    c.brut = c.niveau;
+    if (c.niveau == null) { /* mesure impossible : affiché en gris */ }
+    // pas d'alerte sur un incident isolé : il faut deux contrôles d'affilée
+    else if (c.niveau > pn && c.instable) c.niveau = Math.max(pn, Math.min(c.niveau, p.brut || 0));
+    // pas de clignotement : pour redescendre, il faut repasser nettement sous le seuil
+    else if (c.niveau < pn && c.seuils && c.valeur != null && c.valeur >= c.seuils[pn === 2 ? 'rouge' : 'orange'] * SANTE.retour) c.niveau = pn;
+    const tx = TEXTES_SANTE[c.id];
+    c.nom = tx.nom; c.aide = tx.aide;
+    const l = tx[c.niveau == null ? 0 : c.niveau];
+    c.explication = c.niveau == null ? 'Impossible de vérifier ce point pour le moment.' : l[0]; c.conseil = c.niveau == null ? '' : l[1];
+  });
+  const test = lireJSON(props, 'SANTE_TEST');
+  if (test && test.jusqua > t) liste.push({ id: 'test', nom: 'Test de l\'alerte', niveau: 1,
+    mesure: 'Lancé par ' + test.par + ' à ' + Utilities.formatDate(new Date(test.at), TZ, 'HH:mm'),
+    explication: 'Faux orange, pour vérifier que le voyant et le mail fonctionnent. Il s\'arrête tout seul vers ' + Utilities.formatDate(new Date(test.jusqua), TZ, 'HH:mm') + '.',
+    conseil: 'Rien à faire : vérifier juste que la pastille est passée à l\'orange et que le mail est arrivé.' });
+  const niv = liste.filter(c => c.niveau != null).map(c => c.niveau);
+  let declencheur = null; try { declencheur = ScriptApp.getProjectTriggers().some(x => x.getHandlerFunction() === 'controleSante'); } catch (e) { declencheur = null; }
+  const res = { at: t, version: VERSION, niveau: niv.length ? Math.max.apply(null, niv) : null, declencheur: declencheur,
+    observation: t < debut + SANTE.observation * 86400000 ? debut + SANTE.observation * 86400000 : 0,
+    controles: liste.map(c => ({ id: c.id, nom: c.nom, niveau: c.niveau, brut: c.brut, mesure: c.mesure, explication: c.explication, conseil: c.conseil, aide: c.aide })) };
+  res.histo = historiqueSante(props, t, liste);
+  // mails : un seul par problème (au passage au rouge), un point chaque lundi, et le test
+  const mails = lireJSON(props, 'SANTE_MAILS') || {}, nouveaux = [];
+  liste.forEach(c => { if (c.id === 'test' || c.niveau == null) return; if (c.niveau === 2) { if (mails[c.id] !== 2) nouveaux.push(c); } else delete mails[c.id]; });
+  if (nouveaux.length && envoyerMailSante('🔴 Suivi chantiers : ' + nouveaux.map(c => c.nom.toLowerCase()).join(', ') + ' à traiter vite', nouveaux, res)) nouveaux.forEach(c => { mails[c.id] = 2; });
+  props.setProperty('SANTE_MAILS', JSON.stringify(mails));
+  if (opt.test) res.mailTest = envoyerMailSante('🟠 Suivi chantiers : TEST de l\'alerte (rien à faire)', liste.filter(c => c.id === 'test'), res);
+  const auj = aujourdhui();
+  if (!opt.test && lundi(auj) === auj && Number(Utilities.formatDate(new Date(t), TZ, 'HH')) >= 8 && t - Number(props.getProperty('SANTE_HEBDO') || 0) > 6 * 86400000) {
+    const pb = liste.filter(c => c.niveau);
+    if (envoyerMailSante(pb.length ? 'Suivi chantiers : point de la semaine (' + pb.length + ' point' + (pb.length > 1 ? 's' : '') + ' à surveiller)' : '✅ Suivi chantiers : tout est vert', liste, res)) props.setProperty('SANTE_HEBDO', String(t));
+  }
+  try { props.setProperty('SANTE', JSON.stringify(Object.assign({}, res, { mailTest: undefined }))); } catch (e) { /* trop gros : jamais vu */ }
+  return res;
+}
+/** Un relevé par jour (30 jours) : sert à régler les seuils après la période d'observation. */
+function historiqueSante(props, t, liste) {
+  const h = (lireJSON(props, 'SANTE_HISTO') || []).filter(x => x && x.j), j = Utilities.formatDate(new Date(t), TZ, 'yyyy-MM-dd'), v = {};
+  liste.forEach(c => { v[c.id] = c; });
+  const r = { j: j, r: v.rapidite && v.rapidite.mesure, l: v.taille && v.taille.mesure && v.taille.mesure.split(' lignes')[0], e: v.erreurs && v.erreurs.mesure && v.erreurs.mesure.split(' · ')[0], d: v.drive && v.drive.mesure && v.drive.mesure.split(' (')[0] };
+  const i = h.findIndex(x => x.j === j);
+  if (i >= 0) h[i] = r; else h.push(r);
+  const garde = h.slice(-30);
+  try { props.setProperty('SANTE_HISTO', JSON.stringify(garde)); } catch (e) { /* ignoré */ }
+  return garde.slice(-14).reverse();
+}
+function destinataireSante() { try { return SpreadsheetApp.getActive().getOwner().getEmail(); } catch (e) { return ''; } }
+function envoyerMailSante(sujet, liste, res) {
+  const dest = destinataireSante(); if (!dest) return false;
+  const pastille = n => n == null ? '⚪' : n === 2 ? '🔴' : n === 1 ? '🟠' : '🟢';
+  const corps = ['Voyant « État de santé » de Suivi chantiers PSD — contrôle du ' + Utilities.formatDate(new Date(res.at), TZ, 'dd/MM/yyyy à HH:mm'), '']
+    .concat(liste.map(c => [pastille(c.niveau) + ' ' + c.nom + ' : ' + c.mesure, '   ' + c.explication].concat(c.conseil ? ['   ' + (c.niveau === 2 ? 'Plan de secours : ' : c.niveau === 1 ? 'À prévoir : ' : '') + c.conseil] : []).join('\n')))
+    .concat(['', 'Un seul mail par problème ; un point chaque lundi pour prouver que le contrôle tourne.', 'Le voyant surveille la santé de l\'outil, pas l\'exactitude des calculs.', 'Appli : https://psdlamuresav.github.io/suivi-chantiers/']).join('\n');
+  try { MailApp.sendEmail(dest, sujet, corps); return true; } catch (e) { return false; }
+}
+function lireSante() { return lireJSON(PropertiesService.getScriptProperties(), 'SANTE'); }
+function aSanteTest(ctx) {
+  PropertiesService.getScriptProperties().setProperty('SANTE_TEST', JSON.stringify({ jusqua: Date.now() + SANTE.testMin * 60000, par: ctx.moi.nom, at: Date.now() }));
+  const r = controleSante({ test: true });
+  return { sante: lireSante(), mail: !!r.mailTest };
+}
+function aSanteControle() { controleSante(); return { sante: lireSante() }; }
+function menuSanteAuto() {
+  ScriptApp.getProjectTriggers().filter(t => t.getHandlerFunction() === 'controleSante').forEach(t => ScriptApp.deleteTrigger(t));
+  ScriptApp.newTrigger('controleSante').timeBased().everyMinutes(30).create();
+  controleSante();
+  SpreadsheetApp.getUi().alert('Voyant « État de santé » activé ✔\n\nUn contrôle tourne toutes les 30 minutes. La pastille « Santé » apparaît à côté de « À jour », pour le bureau seulement.\n'
+    + 'Un mail arrive au propriétaire de ce classeur quand un point passe au rouge (une seule fois par problème), et un point chaque lundi.\n\n'
+    + 'Période d\'observation de 3 semaines : ensuite, on règle les seuils sur les vrais chiffres.');
+}
+
+// =====================================================================
 // Menu du Google Sheet (pour le propriétaire du compte)
 // =====================================================================
 function onOpen() {
@@ -676,6 +913,8 @@ function onOpen() {
     .addSeparator()
     .addItem('Sauvegarder maintenant (copie Excel dans Drive)', 'menuSauvegarder')
     .addItem('Activer la sauvegarde automatique (chaque lundi)', 'menuSauvegardeAuto')
+    .addSeparator()
+    .addItem('Activer le voyant « État de santé » (contrôle toutes les 30 min)', 'menuSanteAuto')
     .addToUi();
 }
 function installerOnglets() {
@@ -742,6 +981,7 @@ function sauvegarder() {
   const blob = UrlFetchApp.fetch(url, { headers: { Authorization: 'Bearer ' + ScriptApp.getOAuthToken() } }).getBlob();
   blob.setName('Suivi chantiers ' + Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd') + '.xlsx');
   dossier.createFile(blob);
+  props.setProperty('SAUVEGARDE_OK', String(Date.now())); // pour le voyant « État de santé »
   return dossier.getName();
 }
 function menuSauvegarder() { const n = sauvegarder(); SpreadsheetApp.getUi().alert('Copie Excel enregistrée dans le dossier Drive « ' + n + ' » ✔'); }

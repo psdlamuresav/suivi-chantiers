@@ -234,6 +234,7 @@ async function synchroniser(force) {
     if (!r.ok) { toast(r.erreur, true); return; }
     fusionner(r.records);
     S.params = r.params; S.moi = r.moi; S.depuis = Math.max(0, r.maintenant - 15000); S.derniereSync = Date.now(); S.net = 'ok';
+    S.sante = r.sante || null; // voyant « État de santé » (bureau) : dernier contrôle mis de côté par le serveur
     recalculer(); await persister();
     S.ready = true;
     rendreApres();
@@ -244,6 +245,30 @@ function majPastille(etat) {
   const n = S.file.length;
   el.className = 'sync' + (S.net === 'off' ? ' off' : n ? ' wait' : '') + (S.echecs.length ? ' err' : '');
   el.querySelector('span:last-child').textContent = etat === 'envoi' ? 'Envoi…' : S.net === 'off' ? (n ? `Hors ligne · ${n} en attente` : 'Hors ligne') : n ? `${n} en attente` : 'À jour';
+  majSante();
+}
+
+/* ---------- voyant « État de santé » (bureau seulement) ----------
+   La page ne fait que lire le dernier contrôle du serveur. Elle passe elle-même au GRIS si ce contrôle
+   a plus d'1 h, si le contrôle automatique est arrêté ou si le serveur ne répond pas : jamais un vieux vert. */
+const PERIME_SANTE = 3600000;
+function etatSante() {
+  const s = S.sante;
+  if (S.net === 'off') return { c: 'gris', raison: 'Le serveur ne répond pas (ou cet appareil n\'a pas de réseau). Si le réseau marche et que ça dure, Google a peut-être une panne : les saisies restent en attente sur les téléphones, rien n\'est perdu.' };
+  if (!s || !s.at) return { c: 'gris', raison: 'Le contrôle n\'a encore jamais tourné. Dans le Google Sheet : menu Suivi chantiers > Activer le voyant « État de santé ».' };
+  if (Date.now() - s.at > PERIME_SANTE) return { c: 'gris', raison: 'Le dernier contrôle date de plus d\'une heure : le contrôle automatique ne tourne plus. Dans le Google Sheet : menu Suivi chantiers > Activer le voyant « État de santé » (à refaire).' };
+  if (s.declencheur === false) return { c: 'gris', raison: 'Le contrôle automatique n\'est pas activé (le dernier contrôle a été lancé à la main). Dans le Google Sheet : menu Suivi chantiers > Activer le voyant « État de santé ».' };
+  return { c: s.niveau == null ? 'gris' : ['vert', 'orange', 'rouge'][s.niveau], raison: s.niveau == null ? 'Aucun point n\'a pu être vérifié.' : '' };
+}
+function majSante() {
+  const el = $('sante'); if (!el) return;
+  el.hidden = !S.moi || !S.ready || terrain();
+  if (el.hidden) return;
+  const e = etatSante(), obs = S.sante && S.sante.observation > Date.now();
+  el.className = 'sante ' + e.c + (obs ? ' obs' : '');
+  // période d'observation : la pastille reste discrète (l'orange ne change pas le texte)
+  el.querySelector('span:last-child').textContent = e.c === 'rouge' ? 'Urgent' : e.c === 'orange' && !obs ? 'À surveiller' : e.c === 'gris' ? 'Santé ?' : 'Santé';
+  el.title = 'État de santé de l\'outil : ' + { vert: 'tout va bien', orange: 'à surveiller', rouge: 'à traiter vite', gris: 'impossible de vérifier' }[e.c];
 }
 
 /* ---------- photos : gardées sur le téléphone, envoyées dans la file ---------- */
@@ -311,7 +336,7 @@ function navItems() {
   return [['signalements', 'Suivi', 'inbox', 1], ['recap', 'Récap', 'calendar'], ['heures', 'Heures', 'clock', 2], ['bons', 'Bons', 'file'], ['chantiers', 'Chantiers', 'site'], ['equipe', 'Équipe', 'users'], ['journal', 'Journal', 'journal'], ['reglages', 'Réglages', 'settings']];
 }
 const VUES_TERRAIN = ['accueil', 'signaler', 'mes-heures', 'bons', 'bon', 'bon-edit', 'chantier', 'reglages'];
-const VUES_BUREAU = ['signalements', 'recap', 'heures', 'bons', 'bon', 'bon-edit', 'chantiers', 'chantier', 'equipe', 'journal', 'reglages', 'plus'];
+const VUES_BUREAU = ['signalements', 'recap', 'heures', 'bons', 'bon', 'bon-edit', 'chantiers', 'chantier', 'equipe', 'journal', 'reglages', 'plus', 'sante'];
 function nav() {
   const items = navItems(), cur = { bon: 'bons', 'bon-edit': 'bons', chantier: terrain() ? 'accueil' : 'chantiers' }[S.view] || S.view;
   const badge = k => k === 1 ? `<span class="badge" data-badge="sig"></span>` : k === 2 ? `<span class="badge" data-badge="hrs"></span>` : '';
@@ -334,7 +359,7 @@ function render() {
   const ok = terrain() ? VUES_TERRAIN : VUES_BUREAU;
   if (!ok.includes(S.view)) { S.view = terrain() ? 'accueil' : 'signalements'; history.replaceState(null, '', '#' + S.view); }
   locked = ['signaler', 'mes-heures', 'bon-edit'].includes(S.view);
-  nav();
+  nav(); majSante();
   const v = $('view');
   if (!S.ready) { v.innerHTML = `<div class="empty"><h2>Chargement…</h2><p>${S.net === 'off' ? 'Pas de réseau : les données s\'afficheront dès que le téléphone se reconnecte.' : 'Récupération des chantiers et des signalements.'}</p></div>`; return; }
   const f = VUES[S.view];
@@ -418,4 +443,7 @@ window.addEventListener('offline', () => { S.net = 'off'; majPastille(); });
 document.addEventListener('visibilitychange', () => { if (!document.hidden && Date.now() - S.derniereSync > 20000) synchroniser(); });
 setInterval(() => { if (!document.hidden) synchroniser(); }, 60000);
 if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
-document.addEventListener('DOMContentLoaded', () => { $('sync').onclick = () => { synchroniser(true); toast(S.file.length ? 'Envoi des saisies en attente…' : 'Mise à jour…'); }; demarrer(); });
+document.addEventListener('DOMContentLoaded', () => { $('sync').onclick = () => { synchroniser(true); toast(S.file.length ? 'Envoi des saisies en attente…' : 'Mise à jour…'); };
+  $('sante').onclick = () => { location.hash = '#sante'; };
+  setInterval(majSante, 60000); // le passage au gris (contrôle de plus d'1 h) se voit même sans synchro
+  demarrer(); });

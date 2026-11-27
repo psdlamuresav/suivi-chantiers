@@ -1,6 +1,6 @@
 // Copie de l'appli sur le téléphone : elle s'ouvre même sans réseau.
 // Changer VERSION à chaque publication pour que les téléphones prennent la nouvelle copie.
-const VERSION = 'suivi-1.2';
+const VERSION = 'suivi-1.3';
 const FICHIERS = ['./', 'index.html', 'app.css', 'config.js', 'app.js', 'vues.js', 'outils.js', 'manifest.webmanifest',
   'img/logo-psd.png', 'img/icone-180.png', 'img/icone-192.png', 'img/icone-512.png',
   'lib/jspdf.umd.min.js', 'lib/jspdf.plugin.autotable.min.js', 'lib/xlsx.full.min.js', 'lib/leaflet.js', 'lib/leaflet.css'];
