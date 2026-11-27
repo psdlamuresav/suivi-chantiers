@@ -15,7 +15,7 @@
  */
 
 // Numéro de version : augmenté à CHAQUE modification de ce fichier.
-const VERSION = '1.1';
+const VERSION = '1.2';
 
 const COLL = {
   personnes: { onglet: 'Personnes', cols: ['id', 'nom', 'role', 'niveau', 'binome', 'actif'],
@@ -129,6 +129,18 @@ function estAdmin(p) { return !!p && p.admin === true && p.actif !== false && !p
 function aucunAdmin(ctx) { return !objets(ctx, 'personnes').some(estAdmin); }
 
 /** Tant qu'il n'y a aucun administrateur, la première personne du bureau qui se connecte le devient. */
+// Chantiers créés avant la carte (ou adresse introuvable) : on les place, quelques-uns à chaque synchro du bureau.
+function placerChantiers(ctx) {
+  if (!ctx.bureau) return;
+  const a = objets(ctx, 'chantiers').filter(c => !c.supprime && c.adresse && c.lat == null && c.geoEssai !== c.adresse).slice(0, 5);
+  if (!a.length) return;
+  const lock = LockService.getScriptLock(); lock.waitLock(10000);
+  try {
+    ctx.cache = {};
+    a.forEach(c0 => { const c = un(ctx, 'chantiers', c0.id); if (!c || c.lat != null) return;
+      put(ctx, 'chantiers', Object.assign(c, localiser(c.adresse), { geoEssai: c.adresse })); });
+  } finally { lock.releaseLock(); }
+}
 function premierAdmin(ctx) {
   if (!ctx.moi || ctx.moi.role !== 'bureau' || ctx.moi.admin || !aucunAdmin(ctx)) return;
   const lock = LockService.getScriptLock(); lock.waitLock(10000);
@@ -305,6 +317,7 @@ function aConnexion(ctx) {
 /** Tout ce qui a changé depuis la dernière synchro (depuis = 0 : premier chargement du téléphone). */
 function aSync(ctx) {
   premierAdmin(ctx);
+  placerChantiers(ctx);
   const depuis = Number(ctx.req.depuis) || 0, moi = ctx.moi, b = ctx.bureau;
   const records = {}, auj = aujourdhui();
   const loin = j => addJours(auj, -j);
@@ -370,6 +383,16 @@ function aDistance(ctx) {
   if (!r || !r.routes || !r.routes.length) throw new Error('Itinéraire introuvable : vérifiez l\'adresse.');
   const m = r.routes[0].legs.reduce((s, l) => s + l.distance.value, 0);
   return { km: Math.round(m / 1000) };
+}
+
+// Position d'une ADRESSE de chantier (pour la carte). Rien à voir avec la position des personnes.
+function localiser(adresse) {
+  if (!adresse) return { lat: null, lng: null };
+  try {
+    const r = Maps.newGeocoder().setRegion('fr').setLanguage('fr').setBounds(44.5, 5.3, 45.4, 6.3).geocode(adresse);
+    const g = r && r.status === 'OK' && r.results && r.results[0] && r.results[0].geometry.location;
+    return g ? { lat: Math.round(g.lat * 1e5) / 1e5, lng: Math.round(g.lng * 1e5) / 1e5 } : { lat: null, lng: null };
+  } catch (e) { return { lat: null, lng: null }; }
 }
 
 function aJournal(ctx) {
@@ -533,6 +556,7 @@ function aChantierEnregistrer(ctx) {
     chef: txt(c.chef, 100), km: c.km === '' || c.km == null ? null : nb(c.km), statut: c.statut === 'termine' ? 'termine' : 'encours', notes: txt(c.notes, 2000) });
   if (!o.nom) throw new Error('Donnez un nom au chantier.');
   if (!ex) o.createdAt = Date.now();
+  if (!ex || ex.adresse !== o.adresse || ex.lat == null) Object.assign(o, localiser(o.adresse)); // place le chantier sur la carte
   put(ctx, 'chantiers', o);
   log(ctx, ex ? 'Chantier modifié' : 'Chantier créé', id, o.nom);
   return {};
@@ -601,13 +625,18 @@ function aParamsEnregistrer(ctx) {
 function aDemoCharger(ctx) {
   const auj = aujourdhui(), lun = lundi(auj), D = { demo: true };
   const T_ = [['Exemple · Marc', 'Confirmé'], ['Exemple · Sofiane', 'Novice'], ['Exemple · Léa', 'Confirmé']].map(x => put(ctx, 'personnes', Object.assign({ id: 'ex' + uid(), nom: x[0], role: 'technicien', niveau: x[1], actif: true }, D)).id);
-  const C = [['Exemple · Rénovation SDB Martin', 'M. Martin', '8 rue du Moulin, 38350 La Mure', 'Marc', 2, 'DE26-0142'],
-    ['Exemple · PAC air/eau SCI Les Prés', 'SCI Les Prés', 'ZA des Prés, 38350 Susville', 'Léa', 5, 'DE26-0150'],
-    ['Exemple · Plomberie neuf 4 logements', 'Promoteur Exemple', 'Lotissement Les Hauts, 38119 Pierre-Châtel', 'Marc', 9, 'DE26-0131']]
-    .map(x => put(ctx, 'chantiers', Object.assign({ id: 'ex' + uid(), nom: x[0], client: x[1], adresse: x[2], chef: x[3], km: x[4], devis: x[5], statut: 'encours' }, D)).id);
+  // Clients fictifs, communes autour de La Mure ; position = centre de la commune (approximatif)
+  const C = [['Exemple · Rénovation SDB Martin', 'M. Martin', 'Rue du Breuil, 38350 La Mure', 'Marc', 1, 'DE26-0142', 44.9035, 5.7845],
+    ['Exemple · PAC air/eau SCI Les Prés', 'SCI Les Prés', 'Route de la Mure, 38350 Susville', 'Léa', 4, 'DE26-0150', 44.9170, 5.7690],
+    ['Exemple · Plomberie neuf 4 logements', 'Promoteur Exemple', 'Lotissement Les Hauts, 38119 Pierre-Châtel', 'Marc', 9, 'DE26-0131', 44.9590, 5.7690],
+    ['Exemple · Chaudière granulés gîte', 'Gîte Exemple', 'Route du Lac, 38220 Laffrey', 'Léa', 16, 'DE26-0155', 45.0045, 5.7670],
+    ['Exemple · Fuite cuisine Mme Rossi', 'Mme Rossi', 'Place de la Mairie, 38770 La Motte-d\'Aveillans', 'Marc', 10, '', 44.9600, 5.7390],
+    ['Exemple · Ballon thermodynamique M. Faure', 'M. Faure', 'Grande Rue, 38710 Mens', 'Léa', 30, 'DE26-0158', 44.8160, 5.7500]]
+    .map(x => put(ctx, 'chantiers', Object.assign({ id: 'ex' + uid(), nom: x[0], client: x[1], adresse: x[2], chef: x[3], km: x[4], devis: x[5], lat: x[6], lng: x[7], statut: 'encours' }, D)).id);
   const now = Date.now();
   [[C[0], 'manque', 'Raccords à sertir 16 mm (coudes)', 12, 'u', 'bloquant', T_[0], 4, 'signale'], [C[0], 'manque', 'Siphon de sol inox 150', 1, 'u', 'semaine', T_[1], 3, 'livre'],
-    [C[1], 'probleme', 'Évacuation des condensats impossible côté garage', null, 'u', 'semaine', T_[2], 1, 'signale'], [C[2], 'manque', 'Couronne multicouche 20 mm', 2, 'couronne', 'normal', T_[0], 6, 'commande']]
+    [C[1], 'probleme', 'Évacuation des condensats impossible côté garage', null, 'u', 'semaine', T_[2], 1, 'signale'], [C[2], 'manque', 'Couronne multicouche 20 mm', 2, 'couronne', 'normal', T_[0], 6, 'commande'],
+    [C[3], 'manque', 'Vase d\'expansion 18 L', 1, 'u', 'semaine', T_[2], 2, 'commande'], [C[4], 'probleme', 'Vanne d\'arrêt générale grippée, client à prévenir', null, 'u', 'bloquant', T_[1], 0, 'signale']]
     .forEach(x => {
       const at = now - x[7] * 86400000, h = [{ at: at, statut: 'signale', acteur: x[6], note: '' }];
       if (x[8] !== 'signale') h.push({ at: at + 86400000, statut: 'commande', acteur: ctx.moi.id, note: 'Commandé chez le négoce' });
@@ -620,12 +649,12 @@ function aDemoCharger(ctx) {
       const lignes = x[2].map(l => ({ chantierId: l[0], heures: l[1], note: l[2] })), total = lignes.reduce((a, l) => a + l.heures, 0);
       put(ctx, 'heures', Object.assign({ id: x[0] + '_' + d, techId: x[0], date: d, lignes: lignes, total: total, panier: total > nb(ctx.params.panierH), envoye: false, valide: false }, D));
     });
-  put(ctx, 'bons', Object.assign({ id: 'ex' + uid(), type: 'intervention', numero: 'BI-EX-001', chantierId: C[0], client: 'M. Martin', adresse: '8 rue du Moulin, 38350 La Mure', date: auj, techIds: [T_[0]], heures: 1.5, km: 2,
+  put(ctx, 'bons', Object.assign({ id: 'ex' + uid(), type: 'intervention', numero: 'BI-EX-001', chantierId: C[0], client: 'M. Martin', adresse: 'Rue du Breuil, 38350 La Mure', date: auj, techIds: [T_[0]], heures: 1.5, km: 1,
     travaux: 'Remplacement du siphon de lavabo existant (fuite), reprise du joint de la bonde.', pieces: [{ designation: 'Siphon lavabo à culot démontable', ref: 'Nicoll 0201066', qte: 1, unite: 'u', photo: null, pa: 7.4 }],
     reserves: '', signataire: '', signature: null, statut: 'brouillon', createdAt: now }, D));
   [['Tube multicouche 16 mm', 50, 'm'], ['Raccords à sertir 16 mm', 30, 'u'], ['Receveur extra-plat 90×120', 1, 'u'], ['Mitigeur thermostatique douche', 1, 'u']]
     .forEach((x, i) => put(ctx, 'materiel', Object.assign({ id: 'ex' + uid(), chantierId: C[0], designation: x[0], qte: x[1], unite: x[2], charge: i < 2, chargePar: i < 2 ? T_[0] : null, chargeLe: i < 2 ? now : null }, D)));
-  log(ctx, 'Exemples chargés', '', '3 techniciens, 3 chantiers');
+  log(ctx, 'Exemples chargés', '', '3 techniciens, 6 chantiers');
   return {};
 }
 function aDemoEffacer(ctx) {

@@ -35,6 +35,43 @@ function rappel(me) {
   return out;
 }
 
+/* ---------- carte des chantiers (Leaflet + fond OpenStreetMap, gratuit et sans clé) ---------- */
+// On ne place que les ADRESSES des chantiers : la position des personnes n'est jamais affichée ni enregistrée.
+const itineraire = c => 'https://www.google.com/maps/dir/?api=1&destination=' + encodeURIComponent(c.lat != null ? c.lat + ',' + c.lng : c.adresse || '');
+function blocCarte() {
+  const ch = act(), sans = ch.filter(c => c.lat == null).length;
+  if (!ch.length) return '';
+  return `<div class="card carte-card"><div id="carte" class="carte" role="region" aria-label="Carte des chantiers"></div>
+    <p class="tiny muted">${navigator.onLine ? '' : 'Pas de réseau : le fond de carte s\'affichera au retour du réseau. '}Touchez un point pour voir le chantier et lancer l'itinéraire.${sans ? ` ${sans} chantier${sans > 1 ? 's' : ''} sans position (adresse à préciser dans la fiche).` : ''}</p></div>`;
+}
+function monterCarte() {
+  const el = $('carte'), LF = window.leaflet;
+  if (!el) return;
+  if (!LF) { el.innerHTML = '<p class="muted small" style="padding:16px">Carte indisponible pour le moment.</p>'; return; }
+  const moi = terrain() ? chantierDuJour(S.moi.id) : null;
+  const bloque = new Set(openSigs().filter(s => s.urgence === 'bloquant').map(s => s.chantierId));
+  const pts = act().filter(c => c.lat != null);
+  const carte = LF.map(el, { zoomControl: true, attributionControl: true, scrollWheelZoom: false });
+  LF.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 18, attribution: '© OpenStreetMap' }).addTo(carte);
+  pts.forEach(c => {
+    const cl = bloque.has(c.id) ? 'bad' : c.id === moi ? 'moi' : '';
+    const icone = LF.divIcon({ className: 'pt-carte ' + cl, html: '<span></span>', iconSize: [26, 26], iconAnchor: [13, 13], popupAnchor: [0, -12] });
+    LF.marker([c.lat, c.lng], { icon: icone, title: c.nom }).addTo(carte).bindPopup(
+      `<b>${esc(c.nom)}</b><br><span class="small">${esc([c.client, c.adresse].filter(Boolean).join(' · '))}</span>
+      ${bloque.has(c.id) ? '<br><span class="chip bad">Signalement bloquant</span>' : ''}
+      <div class="row" style="margin-top:8px;gap:6px"><button class="sm" data-act="ouvrirChantier" data-id="${esc(c.id)}">Fiche</button>
+      <a class="btn sm" href="${esc(itineraire(c))}" target="_blank" rel="noopener">Itinéraire</a></div>`);
+  });
+  // garder le zoom et la position quand l'écran se met à jour
+  if (S.carteVue) carte.setView(S.carteVue.c, S.carteVue.z);
+  else if (pts.length > 1) carte.fitBounds(pts.map(c => [c.lat, c.lng]), { padding: [30, 30], maxZoom: 13 });
+  else carte.setView(pts.length ? [pts[0].lat, pts[0].lng] : [44.9035, 5.7845], 12); // La Mure par défaut
+  carte.on('moveend', () => { S.carteVue = { c: carte.getCenter(), z: carte.getZoom() }; });
+  // Leaflet empêche les clics de sortir de la bulle : on branche « Fiche » directement
+  carte.on('popupopen', e => { const b = e.popup.getElement().querySelector('[data-act="ouvrirChantier"]');
+    if (b) b.onclick = () => { S.sel = b.dataset.id; location.hash = '#chantier'; }; });
+}
+
 /* ================= TERRAIN ================= */
 function chantierDuJour(me) {
   const t = iso(new Date());
@@ -73,6 +110,7 @@ function vAccueil() {
       ${s.statut === 'livre' ? `<span class="chip ok">${ico('check').replace('<svg', '<svg style="width:14px;height:14px"')} Livré</span>` : chip(st[0], st[1])}${attente(s)}</div>`; }).join('')}</div></div>`
     : `<p class="muted small">Rien en attente. Ce que vous signalez reste ici jusqu'à ce que le bureau le clôture ; quand c'est livré, ça passe en vert.</p>`}
   <div class="sect"><h2>Chantiers en cours</h2></div>
+  ${blocCarte()}
   <div class="card"><div class="list">${act().map(c => `<div class="li click" data-act="ouvrirChantier" data-id="${esc(c.id)}"><div class="grow"><div class="t">${esc(c.nom)}</div><div class="small muted">${esc(c.adresse || c.client || '')}</div></div>${ico('right').replace('<svg', '<svg style="width:18px;height:18px;color:var(--faint)"')}</div>`).join('') || '<p class="muted small">Aucun chantier en cours.</p>'}</div></div>`;
 }
 
@@ -278,7 +316,7 @@ function vChantier() {
   const maps = c.adresse ? `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(c.adresse)}` : '';
   return `<a class="back" href="#${terrain() ? 'accueil' : 'chantiers'}">${ico('left').replace('<svg', '<svg style="width:18px;height:18px"')} ${terrain() ? 'Accueil' : 'Chantiers'}</a>
   <div class="card"><div class="row between"><div><h1>${esc(c.nom)}</h1><p class="muted small">${esc([c.client, c.devis ? 'devis ' + c.devis : '', c.chef ? 'chef : ' + c.chef : ''].filter(Boolean).join(' · '))}</p></div>${c.statut === 'termine' ? chip('Terminé') : chip('En cours', 'brand')}</div>
-    <div class="row">${c.adresse ? `<a class="btn sm" href="${maps}" target="_blank" rel="noopener">${ico('pin')} ${esc(c.adresse)}</a>` : '<span class="small muted">Adresse non renseignée</span>'}${c.km != null && c.km !== '' ? chip(fq(c.km) + ' km du siège') : ''}</div>
+    <div class="row">${c.adresse ? `<a class="btn sm" href="${maps}" target="_blank" rel="noopener">${ico('pin')} ${esc(c.adresse)}</a><a class="btn sm primary" href="${esc(itineraire(c))}" target="_blank" rel="noopener">Itinéraire</a>` : '<span class="small muted">Adresse non renseignée</span>'}${c.km != null && c.km !== '' ? chip(fq(c.km) + ' km du siège') : ''}</div>
     ${c.notes ? `<p class="small" style="white-space:pre-wrap">${esc(c.notes)}</p>` : ''}
     ${bur ? `<div><button class="sm" data-act="chEdit">Modifier le chantier</button></div>` : ''}</div>
   ${bur && S.confirm === 'chEdit' ? formChantier(c) : ''}
@@ -313,8 +351,8 @@ function formChantier(c) {
 function vReglages() {
   const th = localStorage.getItem('theme') || 'auto', p = S.moi;
   return `<h1>Réglages</h1>
-  <div class="card"><h2>Thème</h2><div class="seg" id="themes">${[['auto', 'Comme le téléphone'], ['light', 'Clair'], ['dark', 'Sombre']].map(([v, l]) => `<label><input type="radio" name="theme" value="${v}" ${th === v ? 'checked' : ''}>${l}</label>`).join('')}</div>
-    <p class="tiny muted">« Comme le téléphone » suit le réglage clair / sombre de l'iPhone ou de l'Android (et passe en sombre le soir si le téléphone le fait). Ce choix ne concerne que ce téléphone.</p></div>
+  <div class="card"><h2>Thème</h2><div class="seg" id="themes">${[['auto', 'Comme le système'], ['light', 'Clair'], ['dark', 'Sombre']].map(([v, l]) => `<label><input type="radio" name="theme" value="${v}" ${th === v ? 'checked' : ''}>${l}</label>`).join('')}</div>
+    <p class="tiny muted">« Comme le système » suit le réglage clair / sombre de l'appareil : iPhone, Android ou ordinateur (et passe en sombre le soir s'il le fait). Ce choix ne concerne que cet appareil.</p></div>
   ${p.role === 'chef' || estAdmin() ? `<div class="card"><h2>${estAdmin() ? "Voir l'appli comme…" : 'Affichage'}</h2><div class="seg">${[['terrain', estAdmin() ? 'Terrain (technicien, chef sur le chantier)' : 'Terrain (mes heures, mes bons)'], ['bureau', 'Bureau (suivi de l\'équipe)']].map(([v, l]) => `<label><input type="radio" name="mode" value="${v}" ${S.mode === v ? 'checked' : ''}>${l}</label>`).join('')}</div>
     ${estAdmin() ? `<p class="tiny muted">Pour essayer l'appli comme un technicien : passez en « Terrain ». Ce que vous saisissez reste à votre nom. Pour revenir, Réglages > Bureau.</p>` : ''}</div>` : ''}
   ${estAdmin() ? `<div class="card"><h2>Administration</h2>
@@ -438,6 +476,7 @@ function vChantiers() {
   const list = L('chantiers').sort((a, b) => (a.statut === 'termine') - (b.statut === 'termine') || a.nom.localeCompare(b.nom));
   return `<div class="row between"><h1>Chantiers</h1><button class="primary" data-act="chNew">+ Nouveau chantier</button></div>
   ${S.confirm === 'chNew' ? formChantier(null) : ''}
+  ${blocCarte()}
   ${list.length ? `<div class="card"><div class="list">${list.map(c => { const o = openSigs().filter(s => s.chantierId === c.id).length, m = L('materiel').filter(x => x.chantierId === c.id);
     return `<div class="li click" data-act="ouvrirChantier" data-id="${esc(c.id)}"><div class="grow"><div class="t">${esc(c.nom)} ${c.devis ? `<span class="mono small faint">${esc(c.devis)}</span>` : ''}</div><div class="small muted">${esc([c.client, c.adresse].filter(Boolean).join(' · '))}</div></div>
       ${o ? chip(o + ' ouvert' + (o > 1 ? 's' : ''), 'bad') : ''}${m.length ? chip(`Matériel ${m.filter(x => x.charge).length}/${m.length}`) : ''}${c.statut === 'termine' ? chip('Terminé') : ''}</div>`; }).join('')}</div></div>` : `<div class="empty"><p>Aucun chantier.</p></div>`}`;
@@ -651,7 +690,7 @@ document.addEventListener('submit', e => {
 const VUES = {
   accueil: vAccueil, signaler: vSignaler, 'mes-heures': vMesHeures, bons: vBons, bon: vBon, 'bon-edit': vBonEdit, chantier: vChantier, reglages: vReglages,
   signalements: vSignalements, recap: vRecap, heures: vHeures, chantiers: vChantiers, equipe: vEquipe, journal: vJournal, plus: vPlus,
-  _apres() { if (S.view === 'bon-edit') OUTILS.setupPad(S.draft, () => garderDraft()); else OUTILS.pad = null; },
+  _apres() { if (S.view === 'bon-edit') OUTILS.setupPad(S.draft, () => garderDraft()); else OUTILS.pad = null; monterCarte(); },
   _quitter(de, vers) {
     if (de === 'signaler') { readSig(); garderDraft(); }
     if (de === 'bon-edit') { readBon(); garderDraft(); }

@@ -200,3 +200,15 @@ td input,td select{min-height:36px;padding:6px 8px;font-size:14.5px}
 .menu-plus{display:grid;grid-template-columns:repeat(2,1fr);gap:10px}
 .editor .sw{display:inline-block;width:16px;height:16px;border-radius:50%;border:2px solid #fff;vertical-align:-3px}
 .card .row > svg{width:24px;height:24px;flex:none}.card.ok .row > svg{color:var(--ok)}
+/* ---------- carte des chantiers ---------- */
+.carte{height:300px;border-radius:var(--r-sm);overflow:hidden;position:relative;z-index:0;isolation:isolate;background:var(--sunk)}
+@media (min-width:900px){.carte{height:380px}}
+.carte-card{padding:10px;gap:8px}
+.pt-carte span{display:block;width:22px;height:22px;border-radius:50%;background:var(--brand);border:3px solid #fff;box-shadow:0 1px 4px rgba(0,0,0,.45)}
+.pt-carte.moi span{background:#3D93D3;width:26px;height:26px;margin:-2px}
+.pt-carte.bad span{background:var(--bad)}
+.leaflet-popup-content{font:inherit;font-size:14px;margin:12px 14px}
+.leaflet-popup-content .btn,.leaflet-popup-content button{color:var(--ink)}
+.leaflet-popup-content a.btn{color:var(--ink)}
+:root[data-theme="dark"] .carte .leaflet-tile-pane{filter:invert(1) hue-rotate(180deg) brightness(.9) contrast(.9)}
+@media (prefers-color-scheme:dark){:root[data-theme="auto"] .carte .leaflet-tile-pane{filter:invert(1) hue-rotate(180deg) brightness(.9) contrast(.9)}}
